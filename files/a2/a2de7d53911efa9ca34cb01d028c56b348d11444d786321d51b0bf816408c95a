@@ -1,0 +1,60 @@
+// 桌面端 preload：渲染进程能碰到的**全部**本地能力，就这几个通道。
+//
+// 为什么需要：工程落盘是浏览器确实做不到的事（网页拿不到任意文件路径），只能走主进程；
+// 而 `/api` 反代在主进程协议处理器里，前端不需要知道后端端口。
+//
+// 红线：只暴露**具名函数**，绝不把 ipcRenderer / fs / require 本身递出去 ——
+// 那等于给页面开了任意文件读写，一个 XSS 就能删用户硬盘。
+//
+// 工程库是「多工程」：list / read / write / remove / thumb 各一个通道，
+// 文件名由渲染侧算好传进来（`projectFileName()`，全库唯一实现）。
+'use strict';
+
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('wcDesktop', {
+  isDesktop: true,
+
+  // ── 工程库 ──────────────────────────────────────────────────────────────
+  /** 列出全部工程（含缩略图 dataURL；`legacy: true` 表示库空但旧版单文件还在） */
+  libList: () => ipcRenderer.invoke('wc:lib-list'),
+  /** 读旧版单文件内容（只在首次升级迁移时用一次） */
+  libReadLegacy: () => ipcRenderer.invoke('wc:lib-read-legacy'),
+  /** 读一个工程（JSON 文本；不存在返回 null） */
+  libRead: (id) => ipcRenderer.invoke('wc:lib-read', id),
+  /** 写一个工程（传 JSON 文本 + 算好的文件名，主进程不解析业务结构） */
+  libWrite: (json, file) => ipcRenderer.invoke('wc:lib-write', json, file),
+  /** 关窗前的最后一笔（`beforeunload` 里用；异步 IPC 在卸载阶段不保证送达，必须同步） */
+  libWriteSync: (json, file) => ipcRenderer.sendSync('wc:lib-write-sync', json, file),
+  /** 删除工程（工程文件 + 缩略图一起进系统回收站） */
+  libRemove: (id) => ipcRenderer.invoke('wc:lib-remove', id),
+  /** 写缩略图（png/jpeg 的 dataURL） */
+  libSetThumb: (id, dataUrl) => ipcRenderer.invoke('wc:lib-set-thumb', id, dataUrl),
+
+  // ── 目录 ────────────────────────────────────────────────────────────────
+  /** 工程目录与索引文件位置（界面提示 / 门禁断言用） */
+  projectPath: () => ipcRenderer.invoke('wc:project-path'),
+  /** 在资源管理器里打开工程目录 */
+  revealProjects: () => ipcRenderer.invoke('wc:reveal-projects'),
+
+  // ── 增量更新 ────────────────────────────────────────────────────────────
+  /** 当前版本（以及当前生效的 overlay 版本，没有则空串） */
+  appVersion: () => ipcRenderer.invoke('wc:app-version'),
+  /** 检查更新：返回最终结论（中间进度走 onUpdateStatus） */
+  updateCheck: () => ipcRenderer.invoke('wc:update-check'),
+  /** 下载并激活（激活=写 state.json，重启后生效） */
+  updateApply: () => ipcRenderer.invoke('wc:update-apply'),
+  /** 回滚到上一个版本 */
+  updateRollback: () => ipcRenderer.invoke('wc:update-rollback'),
+  /**
+   * 订阅更新状态。**只递回调，不递 ipcRenderer 本身**（否则页面能自己伪造任意通道消息）。
+   * 返回取消订阅函数，组件卸载时必须调，否则热更新会重复注册、状态重复刷。
+   */
+  onUpdateStatus: (cb) => {
+    const h = (_e, s) => cb(s);
+    ipcRenderer.on('wc:update-status', h);
+    return () => ipcRenderer.removeListener('wc:update-status', h);
+  },
+  /** 重启应用（更新/回滚生效） */
+  relaunch: () => ipcRenderer.invoke('wc:relaunch'),
+});
