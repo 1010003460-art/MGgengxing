@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- 双核浏览器（360/QQ/搜狗等）强制用 Chromium(webkit) 内核，避免兼容模式导致 <script type=module> 被忽略而白屏 -->
+    <meta name="renderer" content="webkit" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>维度动画 - 在线动画视频制作</title>
+    <!-- 防闪烁：React 挂载前先把主题写到 <html> -->
+    <script>
+      (function() {
+        // ⚠️ 主题切换已停用（2026-10-09）：统一暗色，首屏即暗、避免闪白。
+        // 与 src/hooks/useTheme.ts 的 THEME_SWITCH_ENABLED 保持一致；恢复三态切换时两处一起改回 true。
+        var THEME_SWITCH_ENABLED = false;
+        var isDark;
+        if (!THEME_SWITCH_ENABLED) {
+          isDark = true;
+        } else {
+          var mode = localStorage.getItem('wancai:theme-mode') || 'system';
+          isDark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        }
+        document.documentElement.classList.add(isDark ? 'dark' : 'light');
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-s5zNvE_Q.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/react-vendor-CPocIZ92.js">
+    <link rel="modulepreload" crossorigin href="/assets/misc-vendor-DRpWjECs.js">
+    <link rel="modulepreload" crossorigin href="/assets/router-vendor-DdvHuD0s.js">
+    <link rel="modulepreload" crossorigin href="/assets/state-vendor-DvBw6dPr.js">
+    <link rel="modulepreload" crossorigin href="/assets/icons-vendor-B4KEwHnV.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-CZfmA0jL.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

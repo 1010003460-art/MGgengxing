@@ -1,0 +1,950 @@
+// 维度动画 · 桌面端主进程
+// ─────────────────────────────────────────────────────────────────────────────
+// 设计口径（2026-11-27 立项时定，改动前先看 `src/config/apiBase.ts` 的头部注释）：
+//
+//   渲染进程 = 现有 React 编辑器，**UI 与业务代码零改动**。
+//   主进程负责四件网页做不到的事：
+//     ① 用自定义协议 `app://local` 载入 dist —— `file://` 下 BrowserRouter 必然 404，
+//        而把路由改成 HashRouter 会同时改掉网页版行为（红线：网页版不能丢）。
+//        自定义协议 + SPA fallback 让**两版共用同一份路由代码**。
+//     ② 把 `app://local/api/*` 反代到 Python 侧车 —— 网页版靠 Vite proxy / serve.py 反代，
+//        桌面版没有 proxy。**前端因此仍用相对路径，完全不知道侧车随机端口。**
+//     ③ 拉起 / 守护 / 回收 Python 侧车（随机端口；数据落 %APPDATA%）。
+//     ④ 给所有响应补 COOP/COEP —— ffmpeg.wasm 与 onnxruntime 的多线程依赖 SharedArrayBuffer，
+//        没有这两个头会 `SharedArrayBuffer is not defined`，转码/抠图直接挂。
+//
+// 未做（有意为之，别当成遗漏）：
+//   · preload 只递工程落盘的 4 个具名函数（P2）；`/api` 依旧走反代，前端不需要知道后端端口。
+//   · 静态文件不支持 Range 请求：`ponytail:` dist 里的 mp4 都是演示素材，真视频走后端 /api/media。
+//   · 不做打包（electron-builder）：先把「能开、能编辑、能连通后端、工程不丢」跑通，再谈安装包。
+// ─────────────────────────────────────────────────────────────────────────────
+'use strict';
+
+const { app, BrowserWindow, protocol, net, session, shell, dialog, ipcMain } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const http = require('node:http');
+const { spawn, spawnSync } = require('node:child_process');
+const updater = require('./updater.cjs');
+const fullUpdate = require('./fullUpdate.cjs');
+
+// ── 环境变量网关（必须在 app ready 之前）────────────────────────────────────────
+// 🔴 为什么要有：`app.relaunch()` 不会把 `--user-data-dir` / `--remote-debugging-port`
+//    这些 chromium 开关带过去（实测 2026-11-28：重启后新进程用的是默认 %APPDATA%，
+//    门禁的 CDP 也连不上）。环境变量是 spawn 时继承的，重启后必然还在 —— 门禁和
+//    「同一台机跑多个隔离实例」都靠它。真实用户双击 exe 没有这两个变量，行为不变。
+if (process.env.WC_USER_DATA) app.setPath('userData', path.resolve(process.env.WC_USER_DATA));
+if (process.env.WC_CDP_PORT) app.commandLine.appendSwitch('remote-debugging-port', process.env.WC_CDP_PORT);
+
+const ROOT = path.resolve(__dirname, '..');
+// WC_DIST_DIR：门禁探针用来复用浏览器探针那份产物（否则每条桌面探针各留一份 ~870MB），
+// 便携版也可以拿它指到 U 盘里的产物。
+const DIST = process.env.WC_DIST_DIR ? path.resolve(process.env.WC_DIST_DIR) : path.join(ROOT, 'dist');
+const SERVER = path.join(ROOT, 'server');
+
+/** `--dev` → 连 vite dev server（改代码热更新）；否则走 dist 产物。 */
+const DEV = process.argv.includes('--dev') || process.env.WC_DESKTOP_DEV === '1';
+
+// 🔴 工作目录必须钉在自己脚下：`app.relaunch()` 拉起的子进程**继承父进程的 cwd**，
+//    而父进程的 cwd 往往正是**旧版本目录**（双击 exe 时由 explorer 给，探针 spawn 也一样）。
+//    被 cwd 占住的目录删不掉 —— 清理旧版本时会卡在最后一步 rmdir EBUSY
+//    （实测 2026-11-28：20976 个文件删了 29 秒全删掉，只剩最外层目录删不掉，2.1GB 留着）。
+//    dev 模式不动：仓库根的相对路径都指望 cwd。
+if (!DEV) {
+  try { process.chdir(path.dirname(process.execPath)); } catch { /* 权限异常不影响启动 */ }
+}
+const DEV_URL = process.env.WC_DEV_URL || 'http://127.0.0.1:5173';
+/** 自定义协议的 origin。host 叫 local 只是为了让 `standard` 方案解析出一个像样的 origin。 */
+const ORIGIN = 'app://local';
+
+let mainWindow = null;
+/**
+ * 当前生效的 overlay 目录（增量更新下下来的那几个文件）。
+ * **启动时定一次，运行期不变** —— 这是有意的：更新只在重启后生效，
+ * 于是「正在跑的是哪一版」永远是确定的，不会出现「改到一半被换掉」。
+ */
+let OVERLAY_DIR = '';
+let backendChild = null;
+let backendPort = 0;
+let quitting = false;
+/** 侧车就绪信号：/api 请求在它 resolve 前会「等」而不是立刻 503，避免前端把「还没起好」当成「后端坏了」。 */
+let backendReady;
+const backendReadyPromise = new Promise((res) => { backendReady = res; });
+
+// ── 协议必须以 privileged 注册，且**必须在 app ready 之前** ────────────────────
+// standard：让 `app://local/editor` 拥有正常的 pathname / origin，相对路径与 history API 才按网页规则工作。
+// secure  ：`crypto.subtle`、`navigator.clipboard` 等只在安全上下文可用（编辑器大量使用）。
+// stream  ：/api 的 SSE（/api/agent/chat_stream）要能边收边传，不能整体缓冲。
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'app',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+  },
+]);
+
+// ── 后端进程 ──────────────────────────────────────────────────────────────────
+
+/** 便携版自带的 Python 运行时（`scripts/pack_python.py` 产出，位置 resources/app/python）。
+ *  🔴 有它就不再找系统 Python —— 「换台没装 Python 的电脑也能跑」全靠这一句。
+ *     没打包时（仓库里直接 `npm run electron`）这个目录不存在，行为与以前完全一致。 */
+const BUNDLED_PYTHON = path.join(ROOT, 'python', 'python.exe');
+
+/** 找一台**装了 uvicorn + fastapi** 的 Python。
+ *  Windows 上常有多个 Python：本机实测 `python` = 3.13（无 python-pptx），
+ *  真正跑得动后端的是 3.12。所以不能盲信 `python`，逐个试 `import uvicorn`。
+ *  自带运行时排第一，且同样过这道 `import` 检查：它要是残缺，宁可回落系统 Python，
+ *  也不能让「包里有个 python.exe」变成「启动超时」的假象。 */
+function findPython() {
+  if (process.env.WC_PYTHON) return { cmd: process.env.WC_PYTHON, args: [] };
+  const candidates = [];
+  if (fs.existsSync(BUNDLED_PYTHON)) candidates.push([BUNDLED_PYTHON, []]);
+  candidates.push(...(process.platform === 'win32'
+    ? [['py', ['-3.12']], ['py', ['-3']], ['python', []], ['python3', []]]
+    : [['python3', []], ['python', []]]));
+  for (const [cmd, args] of candidates) {
+    try {
+      const r = spawnSync(cmd, [...args, '-c', 'import uvicorn, fastapi'], { stdio: 'ignore', timeout: 15000 });
+      if (r.status === 0) return { cmd, args };
+    } catch { /* 该候选不存在，继续试下一个 */ }
+  }
+  return { cmd: process.platform === 'win32' ? 'python' : 'python3', args: [] };
+}
+
+/** 让系统分配一个空闲端口（绑 0 再关，拿到内核挑的号）。 */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = http.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+/** 健康探测的单次超时。
+ * 🔴 实测（2026-11-28）：`/api/health` 稳定要 ~2.0 秒——它内部会加载 RAG 语料（fastembed）、
+ *    构造 LangGraph 工具表、并 spawn `officecli --version`。原来的 1500ms **必然**先超时断开，
+ *    于是 `backendPort` 永远是 0，桌面端所有 /api 请求返回「本地后端未就绪」——
+ *    而后端其实已经 `Uvicorn running` 了（现象是：日志里一切正常，界面上 AI 功能全挂）。
+ *    别为了"启动快"把它调回 1.5s，那是在跟后端的真实响应时间赛跑。 */
+const HEALTH_TIMEOUT_MS = 4000;
+
+/** 直连 127.0.0.1 探测健康（用 node:http 而非 net.fetch：不经过 Chromium 网络栈，不受系统代理影响）。 */
+function isHealthy(port, timeout = HEALTH_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/health', timeout, agent: false }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    // 探测失败的原因不能吞：侧车明明打印了 `Uvicorn running` 却一直探测不到时，
+    // 现场只剩一句「启动超时」，看不出是 ECONNREFUSED（没监听）还是 ETIMEDOUT（防火墙/代理）。
+    req.on('error', (e) => {
+      if (process.env.WC_DEBUG_BACKEND) console.warn(`[backend] 健康探测失败 :${port} ${e && (e.code || e.message)}`);
+      resolve(false);
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      if (process.env.WC_DEBUG_BACKEND) console.warn(`[backend] 健康探测超时 :${port}（${timeout}ms）`);
+      resolve(false);
+    });
+  });
+}
+
+async function waitHealthy(port, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    if (await isHealthy(port)) return true;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return false;
+}
+
+async function startBackend() {
+  // dev 模式复用 vite proxy 指向的 8787（否则前端代理与侧车端口对不上）。
+  // prod 模式用随机端口：用户机器上很可能正跑着开发后端，固定 8787 会连错库、写错数据。
+  const preferred = DEV ? 8787 : 0;
+
+  if (preferred && await isHealthy(preferred)) {
+    backendPort = preferred;
+    console.log(`[backend] 复用已运行的 :${preferred}`);
+    backendReady();
+    return;
+  }
+
+  const port = preferred || await freePort();
+  const userData = app.getPath('userData');
+  const logDir = path.join(userData, 'logs');
+  fs.mkdirSync(logDir, { recursive: true });
+
+  // 🔴 数据目录必须离开程序目录：装在 Program Files 时程序目录只读，
+  //    旧逻辑写 `server/wancai.db`、`server/studio_blobs` 会直接失败或丢数据。
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    WANCAI_DB: path.join(userData, 'wancai.db'),
+    WANCAI_BLOBS: path.join(userData, 'studio_blobs'),
+    // 桌面端页面 origin 是 app://local，但 /api 由主进程用 net.fetch 转发（不带 Origin 头），
+    // 所以 CORS 白名单不需要放行 app://local。保留默认值即可。
+    PYTHONIOENCODING: 'utf-8',
+    PYTHONUNBUFFERED: '1',
+    // 🔴 自带运行时的两道隔离（缺了就是「本机能跑、换机全挂」的经典死法）：
+    //    ① PYTHONNOUSERSITE：堵住 %APPDATA%\Python\Python312\site-packages 这层隐形覆盖——
+    //       用户以前手动 pip install 过的东西会盖住包内的包，版本互撞。
+    //    ② PYTHONPATH / PYTHONHOME 直接删掉（见下），它们会把别处的包串进来。
+    PYTHONNOUSERSITE: '1',
+  };
+  delete env.PYTHONPATH;
+  delete env.PYTHONHOME;
+
+  const py = findPython();
+  // 打给人看也打给门禁看：出问题时要能一眼回答「到底用的哪个 Python」，
+  // 而「包里带了 python.exe 却仍走系统 Python」是这一步最典型的假绿。
+  console.log(`[backend] 解释器 ${py.cmd}${py.args.length ? ' ' + py.args.join(' ') : ''}`);
+  const log = fs.createWriteStream(path.join(logDir, 'backend.log'), { flags: 'a' });
+  log.write(`\n===== ${new Date().toISOString()} spawn ${py.cmd} ${py.args.join(' ')} (PORT=${port}) =====\n`);
+
+  backendChild = spawn(py.cmd, [...py.args, path.join(SERVER, 'main.py')], {
+    cwd: SERVER,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  backendChild.stdout.pipe(log);
+  backendChild.stderr.pipe(log);
+  backendChild.on('exit', (code, sig) => {
+    log.write(`----- backend exit code=${code} sig=${sig} -----\n`);
+    backendChild = null;
+    if (!quitting) {
+      // 侧车自己死了：让 /api 立即失败，前端会走「后端离线」降级，而不是无限挂住。
+      backendPort = 0;
+      backendReady();
+    }
+  });
+
+  const ok = await waitHealthy(port, 180_000);
+  backendPort = ok ? port : 0;
+  console.log(`[backend] ${ok ? `就绪 :${port}` : '启动超时（详见 logs/backend.log）'}`);
+  backendReady();
+}
+
+function killBackend() {
+  if (!backendChild || !backendChild.pid) return;
+  const pid = backendChild.pid;
+  backendChild = null;
+  try {
+    if (process.platform === 'win32') {
+      // 🔴 必须 /T：uvicorn 会 fork 出 worker，只杀父进程会留孤儿占着端口。
+      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      process.kill(-pid, 'SIGTERM');
+    }
+  } catch { /* 已经退出了 */ }
+}
+
+// ── 静态文件 ──────────────────────────────────────────────────────────────────
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.hdr': 'image/vnd.radiance',
+  '.exr': 'image/x-exr',
+  '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.webpr': 'application/json; charset=utf-8',
+};
+
+/** COOP/COEP：SharedArrayBuffer 的入场券。用 credentialless 而不是 require-corp —— 
+ *  require-corp 会拦掉所有没带 CORP 头的跨域资源（外部 CDN 图片/字体/纹理直接白块），
+ *  credentialless 同样开启 SAB，但对无 CORP 的跨域资源宽容得多。
+ *
+ *  ⚠️ 只在 `wireIsolationHeaders()` 里写**一次**。曾经在静态响应里也写了一份，
+ *     而 webRequest 用大写开头的键名再追加一份 —— HTTP 头名大小写不敏感、JS 对象键大小写敏感，
+ *     于是头发成 `same-origin, same-origin`，浏览器视为非法值直接忽略，
+ *     表现为 `crossOriginIsolated === false`、`SharedArrayBuffer is not defined`（2026-11-27 实测踩到）。
+ */
+const COOP = 'same-origin';
+const COEP = 'credentialless';
+
+/** 大小写不敏感地删掉同名头，再写唯一一份。 */
+function setHeaderUnique(headers, name, value) {
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === name.toLowerCase()) delete headers[k];
+  }
+  headers[name] = [value];
+}
+
+/**
+ * 静态文件定位：**overlay 优先，基线兜底**。
+ * 这条顺序是增量更新的整个基础 —— 反过来（先基线）就等于更新永不生效。
+ * 两边都做目录穿越防护：overlay 目录是运行期下载写出来的，不能假设里面只有干净路径。
+ * 返回 null 表示越界（调用方给 403）。
+ */
+function resolveStaticFile(rel) {
+  if (OVERLAY_DIR && rel) {
+    const cand = path.join(OVERLAY_DIR, rel);
+    if (cand.startsWith(OVERLAY_DIR + path.sep) && fs.existsSync(cand) && fs.statSync(cand).isFile()) return cand;
+  }
+  const cand = path.join(DIST, rel);
+  if (cand !== DIST && !cand.startsWith(DIST + path.sep)) return null;
+  return cand;
+}
+
+function serveStatic(url) {
+  const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+  let file = resolveStaticFile(rel);
+  // 目录穿越防护：`app://local/../../etc/passwd` 必须被挡住。
+  if (!file) {
+    return new Response('Forbidden', { status: 403 });
+  }
+  // SPA fallback：`app://local/editor` 这类前端路由交给 index.html，与 BrowserRouter 配合。
+  if (!rel || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    file = path.join(DIST, 'index.html');
+    if (!fs.existsSync(file)) {
+      return new Response(
+        `dist 产物不存在：${DIST}\n请先执行 npm run build，或用 npm run desktop:dev 连 dev server。`,
+        { status: 500, headers: { 'content-type': 'text/plain; charset=utf-8' } },
+      );
+    }
+  }
+  const body = fs.readFileSync(file);
+  const type = MIME[path.extname(file).toLowerCase()] || 'application/octet-stream';
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': type,
+      // 带 hash 的产物可以长缓存；index.html 必须每次回源，否则换版本后仍跑旧代码。
+      'cache-control': /[\\/]assets[\\/]/.test(file) ? 'public, max-age=31536000, immutable' : 'no-cache',
+      // COOP/COEP 不在这里写 —— 统一由 wireIsolationHeaders() 处理（重复写会合成非法值）。
+    },
+  });
+}
+
+// ── /api 反代 ─────────────────────────────────────────────────────────────────
+// 这是「前端零改动」的关键：网页版里 `/api/xxx` 被 Vite proxy 转走，桌面版里同一条相对路径
+// 落在 `app://local/api/xxx`，由这里转给侧车。前端完全不知道端口。
+async function proxyApi(request, url) {
+  await backendReadyPromise;
+  if (!backendPort) {
+    return new Response(JSON.stringify({ ok: false, error: '本地后端未就绪，请查看 logs/backend.log' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  const headers = new Headers();
+  for (const [k, v] of request.headers) {
+    const lower = k.toLowerCase();
+    // 丢掉这三个：Origin/Referer 会让后端 CORS 判定失败（白名单里没有 app://local），
+    // Host 必须由目标改写，不能沿用 app://local。
+    if (lower === 'origin' || lower === 'referer' || lower === 'host') continue;
+    headers.set(k, v);
+  }
+
+  const init = { method: request.method, headers };
+  if (request.method !== 'GET' && request.method !== 'HEAD' && request.body) {
+    init.body = request.body;
+    init.duplex = 'half'; // 流式上传（大文件 / multipart）必须声明
+  }
+
+  try {
+    const res = await net.fetch(`http://127.0.0.1:${backendPort}${url.pathname}${url.search}`, init);
+    const out = new Headers(res.headers);
+    // 后端不该看到 app://local 这个 origin，但对前端要显式放行，否则 fetch 读不到 body。
+    out.set('access-control-allow-origin', ORIGIN);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out });
+  } catch (e) {
+    return new Response(JSON.stringify({ ok: false, error: `转发到本地后端失败：${e && e.message}` }), {
+      status: 502,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+}
+
+// ── 工程库（多工程） ──────────────────────────────────────────────────────────
+// 为什么需要它：网页版的工程存在**浏览器 IndexedDB**，而 IndexedDB 按 origin 隔离。
+// 桌面端 origin 是 `app://local`，跟 localhost:5173 / 线上域名都不是同一个库 ——
+// 桌面端天然读不到网页版的工程；更要紧的是用户清一次浏览器缓存，工程就全没了。
+// 桌面应用该把工程写成**用户自己找得到的文件**。
+//
+// 结构（与 `src/utils/projectLibrary.ts` 的网页端一一对应）：
+//   <目录>/library.json          索引 { version, entries: Entry[] }
+//   <目录>/<工程名>.webpr        工程本体（JSON.stringify(project)，与「导出 .webpr」同构）
+//   <目录>/.thumbs/<id>.png      缩略图
+//
+// 🔴 文件名规则**不在主进程实现**：渲染进程算好（`projectFileName()`）传过来，
+//    这里只做 basename 防护 + 同目录重名去重。两份字符串替换逻辑 = 迟早「网页端能存、桌面端存不了」。
+// 🔴 索引写入是**同步**的且只有一个写入点：索引很小（< 100KB），同步写几毫秒，
+//    换来「关窗同步落盘」与「异步自动保存」之间不会有 read-modify-write 丢更新的竞态。
+// 🔴 删除走 `shell.trashItem`（系统回收站）。不用 unlink —— 用户误点就没救了。
+//
+// 旧版单文件 `autosave.webpr` **不迁移、不删除**：`wc:lib-list` 用 `legacy` 字段告诉渲染进程
+// 「库是空的，但旧文件在」，由渲染侧按正常写入路径迁入（这样文件名规则仍只有一份实现）。
+// 旧文件原地保留 = 迁移只增不减。
+
+/** 惰性初始化：`app.getPath` 在 app ready 之前调用会抛。 */
+let projDir = '';
+let libPath = '';
+let thumbDir = '';
+function initProjectPaths() {
+  if (projDir) return;
+  // WC_PROJECT_DIR 是给「便携版 / 门禁探针」用的逃生口：探针必须能指到临时目录，
+  // 否则跑一次门禁就会把用户真实的工程改名、覆盖一遍。
+  projDir = process.env.WC_PROJECT_DIR || path.join(app.getPath('documents'), '维度动画');
+  libPath = path.join(projDir, 'library.json');
+  thumbDir = path.join(projDir, '.thumbs');
+}
+
+const LIB_VERSION = 1;
+
+/** 读索引；不存在/损坏返回 null（null 之后由渲染侧判断要不要迁移旧文件）。 */
+function readIndexOrNull() {
+  initProjectPaths();
+  try {
+    const j = JSON.parse(fs.readFileSync(libPath, 'utf8'));
+    if (j && Array.isArray(j.entries)) return j.entries;
+    console.warn('[library] library.json 结构不对，按空库处理（原文件保留）');
+  } catch (e) {
+    if (e && e.code !== 'ENOENT') console.warn('[library] 读取 library.json 失败', e && e.message);
+  }
+  return null;
+}
+
+/** 索引的唯一写入点（同步 + 原子）。 */
+function writeIndexSync(entries) {
+  initProjectPaths();
+  fs.mkdirSync(projDir, { recursive: true });
+  const tmp = `${libPath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ version: LIB_VERSION, entries }), 'utf8');
+  fs.renameSync(tmp, libPath);
+}
+
+/** 从工程 JSON 里取索引需要的字段（主进程不解析业务结构，只取元数据）。 */
+function entryOf(project, file) {
+  return {
+    id: project.id,
+    name: project.name || '未命名工程',
+    updatedAt: project.updatedAt || Date.now(),
+    width: project.width,
+    height: project.height,
+    scenes: Array.isArray(project.scenes) ? project.scenes.length : 0,
+    file,
+  };
+}
+
+/** 只留文件名，并挡掉路径穿越（`../../evil.webpr`）。 */
+function safeFileName(file) {
+  const b = path.basename(String(file || '')).replace(/[/\\]/g, '_');
+  return b.toLowerCase().endsWith('.webpr') ? b : `${b}.webpr`;
+}
+
+/** 同目录重名去重：目标文件被**别的 id** 占着就加 (2)(3)… */
+function uniqueFileName(entries, wanted, selfId) {
+  const taken = new Set(
+    entries.filter((e) => e && e.id !== selfId && e.file).map((e) => String(e.file).toLowerCase()),
+  );
+  if (!taken.has(wanted.toLowerCase())) return wanted;
+  const base = wanted.replace(/\.webpr$/i, '');
+  for (let i = 2; i < 1000; i++) {
+    const cand = `${base} (${i}).webpr`;
+    if (!taken.has(cand.toLowerCase())) return cand;
+  }
+  return `${base}-${Date.now()}.webpr`;
+}
+
+async function atomicWrite(file, text) {
+  const tmp = `${file}.tmp`;
+  await fsp.writeFile(tmp, text, 'utf8');
+  await fsp.rename(tmp, file);
+}
+
+/** 写入串行化：IPC 可能并发到达，两个 rename 抢同一个目标是真丢数据。 */
+let writeChain = Promise.resolve();
+
+/** 写工程 + 更新索引。返回写入后的条目。 */
+async function writeProjectFile(json, wantedFile) {
+  initProjectPaths();
+  await fsp.mkdir(projDir, { recursive: true });
+  let project;
+  try {
+    project = JSON.parse(json);
+  } catch (e) {
+    throw new Error(`工程 JSON 不合法：${e && e.message}`);
+  }
+  if (!project || !project.id) throw new Error('工程缺少 id');
+
+  const entries = readIndexOrNull() ?? [];
+  const prev = entries.find((e) => e && e.id === project.id);
+  const target = uniqueFileName(entries, safeFileName(wantedFile || `${project.id}.webpr`), project.id);
+  const targetPath = path.join(projDir, target);
+
+  // 改名：旧文件直接 rename 到新名字（同目录，原子），省得「写完再删」中间丢数据。
+  if (prev && prev.file && prev.file !== target) {
+    const oldPath = path.join(projDir, safeFileName(prev.file));
+    try {
+      await fsp.rename(oldPath, targetPath);
+    } catch {
+      /* 旧文件已被用户在资源管理器里删掉/改名 —— 下面照常写新文件即可 */
+    }
+  }
+  await atomicWrite(targetPath, json);
+
+  const entry = entryOf(project, target);
+  const next = entries.filter((e) => e && e.id !== project.id);
+  next.push(entry);
+  writeIndexSync(next);
+  return entry;
+}
+
+/** 同步版（`beforeunload` 用；不用 async 是因为页面卸载阶段异步不保证送达）。
+ *  ⚠️ 改名逻辑必须与异步版**完全一致**：少做一步就会在目录里留下旧名字的文件
+ *     （2026-11-27 实测：改名后立刻关窗 → 「改名是同目录 rename」这条断言失败，
+ *      目录里出现 A1.webpr + A2.webpr 两份，之后删除只认得索引里那份，另一个变成永久孤儿）。 */
+function writeProjectFileSync(json, wantedFile) {
+  initProjectPaths();
+  fs.mkdirSync(projDir, { recursive: true });
+  const project = JSON.parse(json);
+  if (!project || !project.id) throw new Error('工程缺少 id');
+  const entries = readIndexOrNull() ?? [];
+  const prev = entries.find((e) => e && e.id === project.id);
+  const target = uniqueFileName(entries, safeFileName(wantedFile || `${project.id}.webpr`), project.id);
+  const targetPath = path.join(projDir, target);
+  if (prev && prev.file && prev.file !== target) {
+    try {
+      fs.renameSync(path.join(projDir, safeFileName(prev.file)), targetPath);
+    } catch { /* 旧文件已被用户在资源管理器里删掉/改名 —— 下面照常写新文件即可 */ }
+  }
+  const tmp = `${targetPath}.tmp`;
+  fs.writeFileSync(tmp, json, 'utf8');
+  fs.renameSync(tmp, targetPath);
+  const next = entries.filter((e) => e && e.id !== project.id);
+  next.push(entryOf(project, target));
+  writeIndexSync(next);
+  return target;
+}
+
+function thumbCandidates(id) {
+  return [path.join(thumbDir, `${id}.png`), path.join(thumbDir, `${id}.jpg`)];
+}
+
+function readThumbDataUrl(id) {
+  for (const f of thumbCandidates(id)) {
+    try {
+      const buf = fs.readFileSync(f);
+      // 首页一次要列 N 个工程：单张太大就跳过，宁可无图也不能把 IPC 撑爆。
+      if (buf.length > 1_500_000) continue;
+      const mime = f.endsWith('.jpg') ? 'image/jpeg' : 'image/png';
+      return `data:${mime};base64,${buf.toString('base64')}`;
+    } catch { /* 没有这张 */ }
+  }
+  return null;
+}
+
+ipcMain.handle('wc:lib-list', async () => {
+  initProjectPaths();
+  const entries = readIndexOrNull();
+  if (entries) {
+    return {
+      ok: true,
+      legacy: false,
+      entries: entries.map((e) => ({ ...e, thumb: e && e.id ? readThumbDataUrl(e.id) : null })),
+    };
+  }
+  // 索引不存在：库是空的，但旧版单文件可能还在 —— 交给渲染侧迁入（文件名规则只有它一份）。
+  const legacy = fs.existsSync(path.join(projDir, 'autosave.webpr'));
+  return { ok: true, legacy, entries: [] };
+});
+
+/** 旧版单文件内容（只在需要迁移时读一次）。 */
+ipcMain.handle('wc:lib-read-legacy', async () => {
+  initProjectPaths();
+  try {
+    return await fsp.readFile(path.join(projDir, 'autosave.webpr'), 'utf8');
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle('wc:lib-read', async (_e, id) => {
+  initProjectPaths();
+  if (typeof id !== 'string' || !id) return { ok: false, error: '缺少工程 id' };
+  const entries = readIndexOrNull() ?? [];
+  const entry = entries.find((x) => x && x.id === id);
+  const candidates = [];
+  if (entry && entry.file) candidates.push(path.join(projDir, safeFileName(entry.file)));
+  candidates.push(path.join(projDir, `${id}.webpr`)); // 兜底：索引丢了但文件在
+  for (const f of candidates) {
+    try {
+      const s = await fsp.readFile(f, 'utf8');
+      JSON.parse(s);
+      return { ok: true, json: s };
+    } catch (e) {
+      if (e && e.code !== 'ENOENT') console.warn('[library] 读取工程失败', f, e && e.message);
+    }
+  }
+  return { ok: true, json: null };
+});
+
+ipcMain.handle('wc:lib-write', (_e, json, file) => {
+  if (typeof json !== 'string') return { ok: false, error: '工程内容必须是字符串' };
+  const run = () => writeProjectFile(json, file);
+  // 上一棒失败也要接下一棒，否则一次写失败会把队列永久卡死，之后所有保存静默丢失。
+  writeChain = writeChain.then(run, run);
+  return writeChain.then(
+    (entry) => ({ ok: true, entry }),
+    (e) => {
+      console.error('[library] 工程落盘失败', e);
+      return { ok: false, error: String((e && e.message) || e) };
+    },
+  );
+});
+
+ipcMain.on('wc:lib-write-sync', (e, json, file) => {
+  if (typeof json !== 'string') {
+    e.returnValue = { ok: false, error: '工程内容必须是字符串' };
+    return;
+  }
+  try {
+    const f = writeProjectFileSync(json, file);
+    e.returnValue = { ok: true, file: f };
+  } catch (err) {
+    console.error('[library] 关窗落盘失败', err);
+    e.returnValue = { ok: false, error: String((err && err.message) || err) };
+  }
+});
+
+ipcMain.handle('wc:lib-set-thumb', async (_e, id, dataUrl) => {
+  initProjectPaths();
+  if (typeof id !== 'string' || !id) return { ok: false, error: '缺少工程 id' };
+  const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(String(dataUrl || ''));
+  if (!m) return { ok: false, error: '缩略图必须是 png/jpeg 的 dataURL' };
+  try {
+    await fsp.mkdir(thumbDir, { recursive: true });
+    const buf = Buffer.from(m[2], 'base64');
+    const ext = m[1] === 'jpeg' ? 'jpg' : 'png';
+    // 换格式时把另一种删掉，避免首页读到两个版本里的旧那张。
+    const other = thumbCandidates(id).find((f) => !f.endsWith(`.${ext}`));
+    if (other) { try { await fsp.unlink(other); } catch { /* 没有 */ } }
+    await atomicWrite(path.join(thumbDir, `${id}.${ext}`), buf);
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+});
+
+ipcMain.handle('wc:lib-remove', async (_e, id) => {
+  initProjectPaths();
+  if (typeof id !== 'string' || !id) return { ok: false, error: '缺少工程 id' };
+  const entries = readIndexOrNull() ?? [];
+  const entry = entries.find((x) => x && x.id === id);
+  const targets = [];
+  if (entry && entry.file) targets.push(path.join(projDir, safeFileName(entry.file)));
+  targets.push(path.join(projDir, `${id}.webpr`));
+  targets.push(...thumbCandidates(id));
+
+  const trashed = [];
+  for (const f of targets) {
+    if (!fs.existsSync(f)) continue;
+    try {
+      // 进系统回收站：用户误点还能捞回来。unlink 是一去不回。
+      await shell.trashItem(f);
+      trashed.push(path.basename(f));
+    } catch (e) {
+      // 删不掉就**不要**从索引里抹掉它 —— 否则首页看不见了、文件还占着，用户以为删了。
+      console.error('[library] 删除文件失败', f, e && e.message);
+      return { ok: false, error: `无法删除 ${path.basename(f)}：${(e && e.message) || e}` };
+    }
+  }
+  writeIndexSync(entries.filter((x) => x && x.id !== id));
+  return { ok: true, trashed };
+});
+
+ipcMain.handle('wc:project-path', () => {
+  initProjectPaths();
+  return { dir: projDir, file: libPath };
+});
+
+ipcMain.handle('wc:reveal-projects', async () => {
+  initProjectPaths();
+  await fsp.mkdir(projDir, { recursive: true });
+  return shell.openPath(projDir);
+});
+
+// ── 更新（增量，只更 dist 层）──────────────────────────────────────────────────
+// 状态统一用事件推给界面（下载进度需要连续推送，用 invoke 拉不到中间态）。
+function broadcastUpdateStatus(s) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('wc:update-status', s);
+}
+
+ipcMain.handle('wc:app-version', () => {
+  // overlay 生效中时把版本号也告诉界面，方便用户判断「我现在跑的是哪一份」。
+  // previous/canRollback 给「恢复上一版」入口用：没有 overlay 就没有可回的东西。
+  const st = updater.readState();
+  return {
+    version: updater.currentVersion(),
+    overlay: OVERLAY_DIR ? path.basename(OVERLAY_DIR) : '',
+    previous: st.previous || '',
+    canRollback: !!OVERLAY_DIR,
+  };
+});
+/**
+ * 界面是否已经主动查过：首页一挂载就查，就不必再等那个 20 秒的定时器。
+ * 否则同一份 1.2GB 指纹要被算两遍（各占 5 秒 CPU），纯浪费。
+ */
+let updateCheckRequested = false;
+
+/**
+ * 同一份 dist 的指纹算一次就够（3667 个文件 × sha256 ≈ 2~3 秒 CPU）。
+ * 抽了共用 hook 之后首页与编辑器各查一次，没有这层缓存就是白算两遍。
+ * 10 分钟内复用结论：真发了新版，最多晚 10 分钟才发现，这个延迟可接受。
+ */
+const CHECK_TTL = 10 * 60 * 1000;
+let lastCheckResult = null;
+let lastCheckAt = 0;
+/** 装过 / 回滚过之后结论就过期了（版本已经变了，不能再用旧的「发现新版本」）。 */
+function invalidateCheck() {
+  lastCheckResult = null;
+  lastCheckAt = 0;
+}
+
+ipcMain.handle('wc:update-check', () => {
+  updateCheckRequested = true;
+  if (lastCheckResult && Date.now() - lastCheckAt < CHECK_TTL) return lastCheckResult;
+  return updater.check({ onStatus: broadcastUpdateStatus }).then((r) => {
+    lastCheckResult = r;
+    lastCheckAt = Date.now();
+    return r;
+  });
+});
+ipcMain.handle('wc:update-apply', async () => {
+  const r = await updater.apply({ onStatus: broadcastUpdateStatus });
+  if (r && r.ok) invalidateCheck();
+  return r;
+});
+ipcMain.handle('wc:update-rollback', async () => {
+  const r = await updater.rollback();
+  if (r && r.ok) {
+    invalidateCheck();
+    // 回滚是**全局状态变了**：界面可能同时挂着首页提示条、编辑器角标、页脚版本行。
+    // 不广播的话只有点按钮的那一处知道，其余几处还显示旧结论。
+    broadcastUpdateStatus({ phase: 'ready', message: r.message });
+  }
+  return r;
+});
+
+/**
+ * B 层：下载完整包并解压到新目录（**不重启**，重启由用户点按钮）。
+ * 先用上一次 check 的结论；没有就先查一次（用户可能直接点了按钮，没等自动检查跑完）。
+ */
+ipcMain.handle('wc:update-install-full', async () => {
+  updateCheckRequested = true;
+  if (!updater.getLastCheck()) {
+    const r = await updater.check({ onStatus: broadcastUpdateStatus });
+    // 不是 needfull（已最新 / 只有增量 / 出错）就把结论原样回给界面 ——
+    // 别在这里说「没有完整包」，那是另一回事（版本都最新了，本来就不需要包）。
+    if (!r.ok || r.status !== 'needfull') return r;
+  }
+  const lc = updater.getLastCheck();
+  if (!lc || !lc.full) {
+    return { ok: false, status: 'needfull', message: '这次更新没有提供完整包（发布时漏传了），请手动下载安装包' };
+  }
+  const r = await fullUpdate.install({
+    full: lc.full, version: lc.src.version, url: lc.full.url, onStatus: broadcastUpdateStatus,
+  });
+  if (r && r.ok) invalidateCheck();   // 装好了就该重新算，别让人再点一次「下载完整包」
+  return r;
+});
+/** 切到刚装好的新版本（不收路径参数，见 fullUpdate.relaunchTo 的注释）。 */
+ipcMain.handle('wc:update-relaunch-to', () => fullUpdate.relaunchTo());
+
+/** 重启应用（更新生效 / 回滚生效都要走这条）。 */
+ipcMain.handle('wc:relaunch', () => {
+  app.relaunch();
+  app.quit();
+  return { ok: true };
+});
+
+// ── 窗口 ──────────────────────────────────────────────────────────────────────
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1680,
+    height: 1020,
+    minWidth: 1180,
+    minHeight: 700,
+    backgroundColor: '#14171c',
+    show: false,
+    title: '维度动画',
+    autoHideMenuBar: true,
+    webPreferences: {
+      // 安全默认：渲染进程按普通网页对待，不碰 Node。要开放本地能力时走 preload 白名单，
+      // 绝不打开 nodeIntegration。
+      // preload 现在只递 4 个具名函数（工程落盘），见 desktop/preload.cjs。
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      backgroundThrottling: false, // 时间轴/预览在后台标签失焦时也要继续跑
+    },
+  });
+
+  // 外链一律交给系统浏览器，不在应用内开新窗（登录授权、文档链接都走这条）。
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+
+  // 完整包更新重启到新版本后，删掉上一版目录（约 2.1GB）与已装的安装包（1.3GB）。
+  // 判据是「页面加载完成 + 后端就绪」：两个都成立才算新版真能用；任一不成立就不清理，
+  // 用户还能双击旧 exe 回退。逻辑本身幂等，重复调用无害。
+  // 🔴 不能只等 did-finish-load：它比后端就绪**早几十秒**（后端要起 python 再加载 RAG），
+  //    那一刻 backendPort 还是 0，清理会被永久跳过。实测踩到（门禁日志：
+  //    `[update] 后端未就绪，本轮不清理旧版本`，旧目录一直留着）。
+  const pageLoaded = new Promise((r) => mainWindow.webContents.once('did-finish-load', r));
+  Promise.all([backendReadyPromise, pageLoaded]).then(() => {
+    if (!backendPort) {
+      fullUpdate.logCleanup('后端未就绪（port=0），本轮跳过，旧目录留着可回退');
+      console.log('[update] 后端未就绪，本轮不清理旧版本（留着旧目录可回退）');
+      return;
+    }
+    fullUpdate.logCleanup('页面与后端都就绪，8s 后开始清理');
+    // 再等 8 秒：躲开启动时的读盘高峰，用户也不会刚打开就被 15000 个 unlink 拖一下
+    setTimeout(async () => {
+      try {
+        const r = await fullUpdate.cleanupAfterUpdate();
+        if (r && r.removed) console.log(`[update] 已清理旧版本目录 ${r.removed}`);
+        else if (r && r.skipped) console.log(`[update] 跳过清理：${r.skipped}`);
+      } catch (e) {
+        console.warn('[update] 清理旧版本失败（不影响使用）', e && e.message);
+      }
+    }, 8_000);
+  });
+
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
+    console.error('[window] did-fail-load', code, desc, url);
+    dialog.showErrorBox('页面加载失败', `${desc}（${code}）\n${url}\n\ndev 模式请确认 vite 已在 ${DEV_URL} 运行。`);
+  });
+
+  // 渲染进程崩溃要留痕：浏览器里白屏能刷新，桌面端用户只会看到一片黑。
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    console.error('[window] render-process-gone', details);
+  });
+
+  if (DEV) {
+    mainWindow.loadURL(DEV_URL);
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+  } else {
+    // 🔴 必须是 `${ORIGIN}/`，不能是 `${ORIGIN}/index.html`。
+    //    standard scheme 下前者 pathname = `/`，BrowserRouter 认；后者 pathname = `/index.html`，
+    //    **没有任何路由能匹配** → 用户一打开桌面端看到的就是「这个页面路径不存在」。
+    //    2026-11-27 实测踩到：上一版就是这么写的，而 smoke 只断言「#root 有子节点」，
+    //    404 页同样有子节点 → 假绿了一整轮。
+    mainWindow.loadURL(`${ORIGIN}/`);
+  }
+}
+
+// ── 生命周期 ──────────────────────────────────────────────────────────────────
+
+// 单实例：第二次启动时唤回已有窗口，而不是再拉一个侧车、抢同一份 SQLite。
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    // overlay 必须在建窗口之前定下来：协议处理器一收到请求就要知道去哪个目录找文件。
+    updater.init({ distDir: DIST });
+    OVERLAY_DIR = updater.activeOverlayDir();
+    if (OVERLAY_DIR) console.log('[update] 已启用增量更新层', OVERLAY_DIR);
+    // COOP/COEP 的**唯一**写入点，同时覆盖两种载体：
+    //   · prod：页面来自 app://local（自定义协议的响应也会经过 webRequest）
+    //   · dev ：页面来自 http://127.0.0.1:5173（vite 不带这两个头）
+    // 用 setHeaderUnique 而不是直接赋值：见它上面的注释（重复值 = 非法值 = 隔离失效）。
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      const responseHeaders = { ...(details.responseHeaders || {}) };
+      setHeaderUnique(responseHeaders, 'Cross-Origin-Opener-Policy', COOP);
+      setHeaderUnique(responseHeaders, 'Cross-Origin-Embedder-Policy', COEP);
+      callback({ responseHeaders });
+    });
+
+    protocol.handle('app', async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+        return proxyApi(request, url);
+      }
+      return serveStatic(url);
+    });
+
+    if (!DEV) {
+      // 产物缺失时不要弹一个空白窗口让用户猜，直接把原因说清。
+      if (!fs.existsSync(path.join(DIST, 'index.html'))) {
+        await dialog.showMessageBox({
+          type: 'error',
+          title: '找不到构建产物',
+          message: 'dist/index.html 不存在',
+          detail: '请先执行：npm run build\n或者用 npm run desktop:dev 连开发服务器。',
+        });
+      }
+    }
+
+    createWindow();
+    startBackend().catch((e) => {
+      console.error('[backend] 启动异常', e);
+      backendReady();
+    });
+
+    // 打开软件的第一件事不该是抢 CPU 和带宽（核指纹要读 1.2GB），所以延后 20 秒。
+    // 门禁探针要确定性：用 WC_NO_AUTO_UPDATE=1 关掉，避免自动检查与手工调用打架。
+    if (!DEV && !process.env.WC_NO_AUTO_UPDATE) {
+      setTimeout(() => {
+        if (updateCheckRequested) return; // 界面已经查过了
+        updater.check({ onStatus: broadcastUpdateStatus }).catch(() => {});
+      }, 20000);
+    }
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+}
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => { quitting = true; });
+app.on('will-quit', () => { killBackend(); });
+process.on('exit', () => { killBackend(); });

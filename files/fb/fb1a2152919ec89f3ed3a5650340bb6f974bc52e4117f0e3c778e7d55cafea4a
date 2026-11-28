@@ -1,0 +1,228 @@
+// B 层全量更新：换整包。
+//
+// 什么时候需要它：增量（`updater.cjs`，只覆盖 dist 静态文件）够不着的东西变了 ——
+// `desktop/main.cjs`（主进程）、`server/*.py`（后端）、Python 运行时、Electron 本体、模型文件。
+// 这些是「文件已经在运行中/被占用」的部分，热替换做不到，只能整包换。
+//
+// 为什么不像 electron-updater 那样就地覆盖安装：
+//   ① 正在运行的 exe/pyd 在 Windows 上不能删也不能改 —— NSIS 的解法是「安装器等程序退出」，
+//      那要求程序目录可写、且用户能装一次安装器。本项目是**便携版**（解压到任意目录，
+//      甚至 U 盘/只读盘），没有这个前提。
+//   ② 就地覆盖一旦中途断电/失败，目录就残缺到打不开；而换新目录最坏只是「新目录没用上」，
+//      旧目录完好如初 —— 这条不变式和 overlay 那套是同一个：**最坏情况是没更新成，不是打不开**。
+//
+// 流程（每一步失败都回到「旧版本照旧能跑」）：
+//   下载 → 校验 sha256 → 解压到 <父目录>/wancai-<ver> → 验证入口存在 →
+//   清掉 A 层 overlay（新基线已含那些改动，留着会盖住新文件）→ app.relaunch(新 exe) → 退出。
+//
+// 压缩格式：tar.zst。不是 zip 也不是 7z —— Windows 10 1803+ 自带 bsdtar（带 libzstd），
+//   2.07GB 的便携版压到 1.28GB 只要 17 秒，解压同样是十几秒，**零依赖**。
+//   zip 得引第三方库，7z 得让用户装。
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { app, net } = require('electron');
+
+const TAR = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+
+const downloadDir = () => path.join(app.getPath('userData'), 'downloads');
+
+/** 当前 exe 所在目录（便携版根），新版本会解压到它的**父目录**下，与它并列。 */
+function appDir() {
+  return path.dirname(app.getPath('exe'));
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(file);
+    s.on('data', (c) => h.update(c));
+    s.on('error', reject);
+    s.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+/** 目标目录能不能写。不能写就别开始下 1.3GB —— 下完才发现装不了是最差体验。 */
+async function canWrite(dir) {
+  const probe = path.join(dir, `.wc-write-test-${Date.now()}`);
+  try {
+    await fsp.mkdir(dir, { recursive: true });
+    await fsp.writeFile(probe, 'ok');
+    await fsp.rm(probe, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── 下载 ──────────────────────────────────────────────────────────────────────
+/**
+ * 流式下载 + 边写边算 sha256。`.part` 后缀 + 校验通过才 rename —— 半截文件永远不会
+ * 被当成「已下载」。进度每 ~400ms 推一次（1.3GB 每次都推会灌爆 IPC）。
+ */
+async function download({ url, size, sha256, onStatus }, dest) {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+
+  // 已经下好且完整 → 直接用（用户重试时不必重下 1.3GB）
+  if (fs.existsSync(dest)) {
+    const st = await fsp.stat(dest);
+    if ((!size || st.size === size) && (await sha256File(dest)) === sha256) {
+      onStatus({ phase: 'downloading', message: '安装包已下载过，跳过下载', bytes: st.size, totalBytes: st.size });
+      return;
+    }
+    await fsp.rm(dest, { force: true });
+  }
+
+  // 同目录残留的 .part 一律丢掉：没有 Range 续传，留一半的只会让人以为有进度
+  const tmp = `${dest}.part`;
+  await fsp.rm(tmp, { force: true });
+
+  const res = await net.fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`下载安装包失败：HTTP ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || size || 0;
+
+  const h = crypto.createHash('sha256');
+  const fh = await fsp.open(tmp, 'w');
+  let got = 0;
+  let lastAt = 0;
+  try {
+    for await (const chunk of res.body) {
+      h.update(chunk);
+      await fh.write(chunk);
+      got += chunk.length;
+      const now = Date.now();
+      if (now - lastAt > 400) {
+        lastAt = now;
+        onStatus({
+          phase: 'downloading',
+          message: `正在下载完整包 ${(got / 1048576).toFixed(0)} / ${(total / 1048576).toFixed(0)} MB`,
+          bytes: got, totalBytes: total,
+        });
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+  const actual = h.digest('hex');
+  if (sha256 && actual !== sha256) {
+    await fsp.rm(tmp, { force: true });
+    throw new Error(`安装包校验失败：期望 ${sha256.slice(0, 12)}…，实际 ${actual.slice(0, 12)}…`);
+  }
+  await fsp.rename(tmp, dest);
+}
+
+// ── 解压 ──────────────────────────────────────────────────────────────────────
+function extract(archive, dest) {
+  return new Promise((resolve, reject) => {
+    // --strip-components=1：发布包里顶层是 `wancai-<ver>/`，解到目标目录时要把它剥掉，
+    // 否则会变成 `<新目录>/wancai-0.1.3/维度动画.exe`（多一层，路径全部对不上）。
+    const p = spawn(TAR, ['--zstd', '-xf', archive, '-C', dest, '--strip-components=1'], {
+      windowsHide: true,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let err = '';
+    p.stderr.on('data', (d) => { err += String(d); });
+    p.on('error', reject);
+    p.on('exit', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`解压失败（tar 退出码 ${code}）：${err.trim().slice(0, 300) || '无输出'}`));
+    });
+  });
+}
+
+// ── 安装 ──────────────────────────────────────────────────────────────────────
+let installing = false;
+/** 刚装好的那个 exe。不用渲染进程传路径 —— 那等于把「启动任意程序」递给页面。 */
+let pendingExe = '';
+
+/**
+ * 下载并装到新目录。**不自动重启** —— 由界面上的「立即重启」按钮触发 relaunch，
+ * 用户可能还想先存一下正在编辑的东西。
+ * 返回 { ok, status: 'ready'|'error', dest, exe, message }
+ */
+async function install({ full, version, url, onStatus }) {
+  const report = (s) => { try { onStatus && onStatus(s); } catch { /* 界面没了不影响安装 */ } };
+  if (installing) return { ok: false, status: 'busy', message: '正在安装完整包' };
+  if (!full || !full.file || !full.sha256) {
+    return { ok: false, status: 'error', message: '更新源里没有完整包信息（发布时漏传了？）' };
+  }
+  installing = true;
+  try {
+    const root = path.dirname(appDir());
+    if (!(await canWrite(root))) {
+      const msg = `没有权限写入 ${root}，无法自动安装。请手动下载安装包。`;
+      report({ phase: 'error', message: msg });
+      return { ok: false, status: 'error', message: msg, manual: true };
+    }
+
+    // 目录名用英文：中文路径会在 tar/cmd/PowerShell 之间来回转码，出问题最难查。
+    const destName = `wancai-${version}`;
+    const dest = path.join(root, destName);
+    const exeName = path.basename(app.getPath('exe'));
+    // 🔴 绝不解压到自己正在运行的那个目录上：下面有一句 rmSync(dest, recursive)，撞上就是
+    //    把用户正在用的程序当场删掉（新版装完后如果又检测到「同版本需要重装」就会走到这里）。
+    if (path.resolve(dest) === path.resolve(appDir())) {
+      throw new Error(`目标目录与当前运行目录相同（${dest}），拒绝覆盖正在运行的文件`);
+    }
+    const archive = path.join(downloadDir(), full.file);
+
+    await download({ url, size: full.size, sha256: full.sha256, onStatus: report }, archive);
+
+    report({ phase: 'downloading', message: '正在解压（约 20 秒）…', bytes: 1, totalBytes: 1 });
+    // 同版本目录可能上次解压到一半：先整目录丢掉（这里删的是**我们自己刚建的**版本目录，
+    // 不是用户正在运行的那份 —— 名字带版本号，且下面还会校验 exe 存在）
+    await fsp.rm(dest, { recursive: true, force: true });
+    await fsp.mkdir(dest, { recursive: true });
+    await extract(archive, dest);
+
+    // 入口校验：解压中断/包不全时，绝不能把用户 relaunch 到一个打不开的目录
+    const newExe = path.join(dest, exeName);
+    const newIndex = path.join(dest, 'resources', 'app', 'dist', 'index.html');
+    for (const [what, p] of [['主程序', newExe], ['前端入口', newIndex]]) {
+      if (!fs.existsSync(p)) throw new Error(`解压后缺少${what}：${p}`);
+    }
+
+    // A 层 overlay 必须清掉：它装的是**旧基线**的差异文件，新包已经包含这些改动，
+    // 留着会在协议处理器里「overlay 优先」把新文件盖回旧内容（版本错乱的经典来源）。
+    try {
+      await fsp.rm(path.join(app.getPath('userData'), 'overlay'), { recursive: true, force: true });
+    } catch (e) {
+      // 删不掉不是致命问题（重启后仍是旧 overlay + 新基线），但要把话说清楚
+      report({ phase: 'downloading', message: `提示：旧增量缓存没删掉（${e.message}），可能仍显示旧界面` });
+    }
+
+    const msg = `完整包已就绪（v${version}），点「立即重启」切到新版本。旧目录 ${appDir()} 可以手工删除。`;
+    pendingExe = newExe;
+    report({ phase: 'ready', message: msg, latest: version, bytes: full.size, totalBytes: full.size });
+    return { ok: true, status: 'ready', message: msg, dest, exe: newExe };
+  } catch (e) {
+    const msg = `安装完整包失败：${(e && e.message) || e}`;
+    report({ phase: 'error', message: msg });
+    return { ok: false, status: 'error', message: msg };
+  } finally {
+    installing = false;
+  }
+}
+
+/** 重启到刚装好的新版本（只认 install() 自己记下的那个 exe）。 */
+function relaunchTo() {
+  if (!pendingExe || !fs.existsSync(pendingExe)) {
+    return { ok: false, message: '还没有已装好的新版本（先点下载完整包）' };
+  }
+  // 🔴 显式传 args：只给 execPath 时 Electron 的默认值（process.argv.slice(1)）在打包后
+  //    实测会把 chromium 开关丢掉 —— 用户重开时丢的可能是他自己的 `--user-data-dir`。
+  const args = process.argv.slice(1);
+  console.log(`[fullupdate] 重启到 ${pendingExe}，参数 ${JSON.stringify(args)}`);
+  app.relaunch({ execPath: pendingExe, args });
+  // 800ms 而不是 0：IPC 的回包（`{ok:true}`）要穿过 CDP/渲染进程才回到界面/探针，
+  // 200ms 实测会把回包掐断（界面停在「正在重启」，探针那边 evaluate 直接挂到超时）。
+  // 这点延迟用户完全感知不到，但「点了没反应」是会被当成 bug 报上来的。
+  setTimeout(() => app.quit(), 800);
+  return { ok: true, exe: pendingExe };
+}
+
+module.exports = { install, relaunchTo, downloadDir, appDir, TAR };
