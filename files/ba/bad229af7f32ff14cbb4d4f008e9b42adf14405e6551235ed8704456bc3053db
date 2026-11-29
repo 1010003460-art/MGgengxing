@@ -1,0 +1,6 @@
+{
+  "name": "wancai",
+  "productName": "维度动画",
+  "version": "0.1.9",
+  "main": "desktop/main.cjs"
+}

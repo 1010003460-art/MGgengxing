@@ -1,0 +1,458 @@
+// 桌面端增量更新器。
+//
+// 为什么自研而不是 electron-updater：
+//   后者只能整包更新（每次 1.2GB），因为它的模型是「一个安装包一个版本」。
+//   本项目产物里代码只占 6%，素材/模型几乎永不变 → 清单式差分每次只有几 MB。
+//
+// 磁盘布局（关键：**不复制 727MB 的 dist**）：
+//   resources/app/dist/           基线（安装包自带，只读）
+//   %APPDATA%/维度动画/overlay/
+//     state.json                  { active: "0.1.1", previous: "0.1.0" }
+//     0.1.1/assets/xxx.js         只放**变过**的文件，路径与 dist 同构
+//   协议处理器先查 overlay 再回落基线 → 影响面天然限制在变过的文件上。
+//   回滚 = 把 state.json 删掉/指回旧版本，overlay 目录直接丢弃即可，不用「反操作」。
+//
+// 🔴 三条不变式：
+//   1. 只在**全部文件校验通过**之后才写 state.json。写一半的 overlay 永不被启用。
+//   2. 任何一步失败都保持旧版本可运行，并把可读原因交回界面（不白屏、不静默）。
+//   3. 只做 dist 层。server/（Python）、desktop/、Electron 本体变更 → 只报告「需整包重装」，
+//      绝不尝试自己替换正在运行的文件。
+'use strict';
+
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { app, net } = require('electron');
+
+// ── 更新源 ────────────────────────────────────────────────────────────────────
+// 🔴 raw.githubusercontent.com 在本机被重置（实测 2026-11-28），github.com/.../raw 会 302 过去。
+//    能用的是 jsDelivr 的 fastly / gcore 节点，以及 api.github.com（限流 60/时，只用于查版本）。
+// 🔴 必须走 `@v<版本>` 不可变地址：jsDelivr 对已存在的文件有缓存，走 @main 时改过的文件
+//    会持续返回旧内容（实测 30 秒后仍旧），而 manifest.json 每次发布都变。
+const REPO_SLUG = '1010003460-art/MGgengxing';
+const TAG_API = `https://api.github.com/repos/${REPO_SLUG}/tags`;
+const CDN = [
+  `https://fastly.jsdelivr.net/gh/${REPO_SLUG}`,
+  `https://gcore.jsdelivr.net/gh/${REPO_SLUG}`,
+];
+
+/** 只自动更新这一层；其它层变了就要求整包重装。 */
+const AUTO_LAYER = 'dist';
+
+let DIST_DIR = '';
+/** 门禁/便携版用：指到一个本地静态源，避免测试依赖公网。 */
+const updateBase = () => (process.env.WC_UPDATE_BASE || '').replace(/\/+$/, '');
+
+function init({ distDir }) {
+  DIST_DIR = distDir;
+}
+
+// ── 版本 ──────────────────────────────────────────────────────────────────────
+/** 自身版本：包内 package.json 的 version。门禁可用 WC_APP_VERSION 覆盖。 */
+function currentVersion() {
+  if (process.env.WC_APP_VERSION) return process.env.WC_APP_VERSION;
+  try {
+    const p = path.join(__dirname, '..', 'package.json');
+    return JSON.parse(fs.readFileSync(p, 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/** 数字段比较（只认 x.y.z 前三位，预发布标记一概不看）。 */
+function cmpVersion(a, b) {
+  const pa = String(a).split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b).split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+// ── overlay 状态 ──────────────────────────────────────────────────────────────
+function overlayRoot() {
+  return path.join(app.getPath('userData'), 'overlay');
+}
+function statePath() {
+  return path.join(overlayRoot(), 'state.json');
+}
+function readState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(statePath(), 'utf8'));
+    // 只接受形如 1.2.3 的版本号：state.json 是可写文件，不能让 `..` 之类的东西变成路径
+    if (s && typeof s.active === 'string' && /^\d+\.\d+\.\d+$/.test(s.active)) return s;
+  } catch { /* 没有就是没启用过 overlay */ }
+  return { active: '', previous: '' };
+}
+function overlayDirFor(ver) {
+  return path.join(overlayRoot(), ver);
+}
+
+/** 当前生效的 overlay 目录（没有则空串）。main.cjs 的协议处理器用它。 */
+let activeOverlayCache;
+function activeOverlayDir() {
+  if (activeOverlayCache !== undefined) return activeOverlayCache;
+  const st = readState();
+  let d = '';
+  if (st.active) {
+    const cand = overlayDirFor(st.active);
+    if (fs.existsSync(cand)) d = cand;
+  }
+  // 运行期只解析一次：核对 2500 个文件时每次读一遍 state.json 是 2500 次系统调用，
+  // 而且「正在跑的是哪一版」本来就不该在运行中途变（更新只在重启后生效）。
+  activeOverlayCache = d;
+  return d;
+}
+
+// ── HTTP ──────────────────────────────────────────────────────────────────────
+async function fetchOk(url, { timeout = 20000 } = {}) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), timeout);
+  try {
+    // cache: 'no-store' —— 主进程也有 Chromium 的 HTTP 缓存，更新检查必须绕过它。
+    return await net.fetch(url, { signal: ac.signal, cache: 'no-store' });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function getJson(url, timeout) {
+  const r = await fetchOk(url, { timeout });
+  if (!r.ok) throw new Error(`${url} 返回 HTTP ${r.status}`);
+  return r.json();
+}
+
+// ── 指纹 ──────────────────────────────────────────────────────────────────────
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(file);
+    s.on('data', (c) => h.update(c));
+    s.on('error', reject);
+    s.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+/** 本地实际生效的那份文件：overlay 优先，其次基线 dist。 */
+function resolveLocalFile(rel) {
+  const ov = activeOverlayDir();
+  if (ov) {
+    const p = path.join(ov, rel);
+    if (p.startsWith(ov + path.sep) && fs.existsSync(p) && fs.statSync(p).isFile()) return p;
+  }
+  return path.join(DIST_DIR, rel);
+}
+
+// ── 发现版本 ──────────────────────────────────────────────────────────────────
+/**
+ * 返回 { version, urls: { manifest, blob(hash) } }。
+ * 门禁走 WC_UPDATE_BASE（本地静态目录），正式走 GitHub tags + jsDelivr。
+ */
+async function discoverLatest() {
+  const base = updateBase();
+  if (base) {
+    const j = await getJson(`${base}/latest.json`, 8000);
+    const version = String(j.version || '');
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`更新源给的版本号不合法：${version}`);
+    return {
+      version,
+      kind: 'static',
+      urls: {
+        manifest: `${base}/v${version}/manifest.json`,
+        blob: (h) => `${base}/v${version}/files/${h.slice(0, 2)}/${h}`,
+      },
+    };
+  }
+  const tags = await getJson(TAG_API, 15000);
+  const versions = (Array.isArray(tags) ? tags : [])
+    .map((t) => String((t && t.name) || '').replace(/^v/, ''))
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v))
+    .sort(cmpVersion);
+  if (!versions.length) throw new Error('远端没有任何版本标签');
+  const version = versions[versions.length - 1];
+  return {
+    version,
+    kind: 'github',
+    urls: {
+      // 两个 CDN 节点：fastly 与 gcore 在本机实测都通，cdn.jsdelivr.net 不通。
+      manifest: (i = 0) => `${CDN[i] || CDN[0]}@v${version}/manifest.json`,
+      blob: (h, i = 0) => `${CDN[i] || CDN[0]}@v${version}/files/${h.slice(0, 2)}/${h}`,
+    },
+  };
+}
+
+async function loadManifest(src) {
+  if (src.kind === 'static') {
+    return getJson(src.urls.manifest, 30000);
+  }
+  // CDN 节点轮换：某个节点抽风时自动换另一个，别让一次 DNS/CDN 抖动变成「检查失败」。
+  let lastErr;
+  for (let i = 0; i < CDN.length; i++) {
+    try {
+      return await getJson(src.urls.manifest(i), 30000);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
+}
+/** 统一取 blob 地址：static 源只有一个，github 源要带节点序号。 */
+function blobUrlOf(src, hash, attempt = 0) {
+  return src.kind === 'static' ? src.urls.blob(hash) : src.urls.blob(hash, attempt);
+}
+
+/**
+ * 完整包（B 层）的下载地址。
+ * 走 GitHub Release asset 而不是 jsDelivr：1.3GB 的二进制塞进 git 仓库既超 100MB 单文件限制，
+ * 也会让每次 clone 都背上它。Release asset 是 GitHub 专门用来放产物的通道（单文件上限 2GiB）。
+ */
+function fullUrlOf(src, version, full) {
+  if (!full || !full.file) return '';
+  /**
+   * 清单里写死的绝对地址优先。
+   * 为什么需要这条：GitHub Release 的资产下载域名（objects.githubusercontent.com）在国内
+   * 连不上（实测 http=000），而 1.3GB 的整包又只能放对象存储。发布脚本 --full-url 一给，
+   * 清单里就带上地址，客户端不必改代码就能换托管。
+   */
+  if (typeof full.url === 'string' && /^https?:\/\//i.test(full.url)) return full.url;
+  const base = updateBase();
+  if (base) return `${base}/v${version}/${full.file}`;   // 门禁：本地静态源
+  return `https://github.com/${REPO_SLUG}/releases/download/v${version}/${full.file}`;
+}
+
+// ── 检查 ──────────────────────────────────────────────────────────────────────
+/**
+ * 计算「需要下哪些文件」。只比对哈希，不做任何写盘。
+ * 返回 { latest, needFull, files:[{rel,hash,size}], unavailable:[rel], bytes, layers }
+ */
+async function computePlan(src, manifest, onProgress) {
+  const files = manifest && manifest.files;
+  if (!files || typeof files !== 'object') throw new Error('清单格式不对：缺少 files');
+
+  const need = [];
+  const unavailable = [];
+  const changedLayers = new Set();
+  let bytes = 0;
+
+  const entries = Object.entries(files);
+  const total = entries.length;
+  let done = 0;
+
+  // 并发 8：2523 个 dist 文件 + 1138 个 server 文件，串行要 5 秒以上
+  const queue = entries.slice();
+  const worker = async () => {
+    while (queue.length) {
+      const [rel, meta] = queue.shift();
+      const hash = meta && meta[0];
+      const size = (meta && meta[1]) || 0;
+      const [layer] = rel.split('/');
+      const local = layer === AUTO_LAYER ? resolveLocalFile(rel.slice(AUTO_LAYER.length + 1)) : path.join(DIST_DIR, '..', rel);
+      let mine = null;
+      try {
+        // 大小不一致就一定要换，省一次哈希；一致才比内容（大小相同但内容变了是最容易漏的）
+        const st = await fsp.stat(local);
+        mine = st.size === size ? await sha256File(local) : null;
+      } catch {
+        mine = null; // 本地没有
+      }
+      if (mine !== hash) {
+        changedLayers.add(layer);
+        if (layer === AUTO_LAYER) {
+          need.push({ rel: rel.slice(AUTO_LAYER.length + 1), hash, size });
+          bytes += size;
+        }
+      }
+      done++;
+      if (onProgress && done % 200 === 0) onProgress({ phase: 'verify', done, total });
+    }
+  };
+  await Promise.all(Array.from({ length: 8 }, worker));
+
+  // 只有 dist 层变了才能自动更新；server/desktop/electron 变了必须整包重装。
+  const needFull = [...changedLayers].some((l) => l !== AUTO_LAYER);
+  return { need, unavailable, bytes, needFull, changedLayers: [...changedLayers] };
+}
+
+let lastCheck = null;
+
+async function check({ onStatus } = {}) {
+  const report = (s) => { try { onStatus && onStatus(s); } catch { /* 界面没了不该影响更新 */ } };
+  const from = currentVersion();
+  report({ phase: 'checking', message: '正在检查更新…' });
+  try {
+    const src = await discoverLatest();
+    if (cmpVersion(src.version, from) <= 0) {
+      report({ phase: 'uptodate', message: `已是最新版本（${from}）`, current: from, latest: src.version });
+      return { ok: true, status: 'uptodate', current: from, latest: src.version };
+    }
+    report({ phase: 'checking', message: `发现新版本 ${src.version}，正在核对文件…`, latest: src.version });
+    const manifest = await loadManifest(src);
+    const plan = await computePlan(src, manifest, (p) => report({ phase: 'checking', message: `核对文件 ${p.done}/${p.total}`, ...p }));
+
+    if (plan.needFull) {
+      const layers = plan.changedLayers.filter((l) => l !== AUTO_LAYER).join(' / ');
+      // 完整包信息由发布脚本写进清单（file/size/sha256/可选 url）；没写就只能让用户手动重下安装包。
+      const full = manifest.full && manifest.full.file
+        ? { file: manifest.full.file, size: manifest.full.size || 0, sha256: manifest.full.sha256 || '', url: manifest.full.url || '' }
+        : null;
+      if (full) full.url = fullUrlOf(src, src.version, full);
+      const msg = full
+        ? `新版本 ${src.version} 改动了 ${layers}，需下载完整包（${(full.size / 1048576).toFixed(0)} MB）`
+        : `新版本 ${src.version} 改动了 ${layers}，需要重新下载安装包（更新源未提供完整包）`;
+      // needfull 也要记下来：装完整包那步要用 src.version 与 full，不然得再查一次、再算一遍指纹
+      lastCheck = { src, manifest, plan, full };
+      report({ phase: 'needfull', message: msg, latest: src.version, current: from, bytes: full ? full.size : 0 });
+      return { ok: true, status: 'needfull', current: from, latest: src.version, message: msg, full };
+    }
+    const out = {
+      ok: true,
+      status: plan.need.length ? 'available' : 'uptodate',
+      current: from,
+      latest: src.version,
+      bytes: plan.bytes,
+      count: plan.need.length,
+      unavailable: plan.unavailable,
+      message: plan.need.length
+        ? `新版本 ${src.version}，需下载 ${plan.need.length} 个文件（${(plan.bytes / 1048576).toFixed(1)} MB）`
+        : `已是最新版本（${from}）`,
+    };
+    lastCheck = { src, manifest, plan };
+    report({ phase: out.status, message: out.message, ...out });
+    return out;
+  } catch (e) {
+    const msg = `检查更新失败：${(e && e.message) || e}`;
+    report({ phase: 'error', message: msg });
+    return { ok: false, status: 'error', message: msg };
+  }
+}
+
+// ── 下载并激活 ────────────────────────────────────────────────────────────────
+async function downloadOne(urlCandidates, dest, expectHash, timeout = 120000) {
+  const ac = new AbortController();
+  const t = setTimeout(() => ac.abort(), timeout);
+  try {
+    let res = null;
+    let lastErr = null;
+    for (const u of urlCandidates) {
+      try {
+        res = await net.fetch(u, { signal: ac.signal, cache: 'no-store' });
+        if (res.ok) break;
+        lastErr = new Error(`${u} 返回 HTTP ${res.status}`);
+        if (res.status !== 404) throw lastErr;
+      } catch (e) {
+        lastErr = e;
+        res = null;
+      }
+    }
+    if (!res || !res.ok) {
+      const e = lastErr || new Error('下载失败');
+      e.code = 'NOTFOUND';
+      throw e;
+    }
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.part`;
+    const h = crypto.createHash('sha256');
+    const fh = await fsp.open(tmp, 'w');
+    try {
+      for await (const chunk of res.body) {
+        h.update(chunk);
+        await fh.write(chunk);
+      }
+    } finally {
+      await fh.close();
+    }
+    const got = h.digest('hex');
+    if (got !== expectHash) {
+      await fsp.rm(tmp, { force: true });
+      const e = new Error(`校验失败：期望 ${expectHash.slice(0, 12)}…，实际 ${got.slice(0, 12)}…`);
+      e.code = 'BADHASH';
+      throw e;
+    }
+    await fsp.rename(tmp, dest);
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+let applying = false;
+
+async function apply({ onStatus } = {}) {
+  const report = (s) => { try { onStatus && onStatus(s); } catch { /* 同上 */ } };
+  if (applying) return { ok: false, status: 'busy', message: '正在更新中' };
+  if (!lastCheck) {
+    const r = await check({ onStatus });
+    if (!r.ok || r.status !== 'available') return r;
+  }
+  const { src, plan } = lastCheck;
+  if (!plan || !plan.need.length) return { ok: true, status: 'uptodate', message: '没有需要更新的文件' };
+
+  applying = true;
+  const ver = src.version;
+  const dir = overlayDirFor(ver);
+  const prev = readState();
+  try {
+    // 先清掉同版本残留：上次下载一半的目录不能被当成"已下好"。
+    await fsp.rm(dir, { recursive: true, force: true });
+    let doneBytes = 0;
+    let i = 0;
+    const total = plan.need.length;
+    for (const item of plan.need) {
+      const dest = path.join(dir, item.rel);
+      const urls = src.kind === 'static'
+        ? [blobUrlOf(src, item.hash)]
+        : [blobUrlOf(src, item.hash, 0), blobUrlOf(src, item.hash, 1)];
+      await downloadOne(urls, dest, item.hash);
+      doneBytes += item.size;
+      i++;
+      report({
+        phase: 'downloading',
+        message: `正在下载 ${i}/${total}`,
+        done: i, total,
+        bytes: doneBytes, totalBytes: plan.bytes,
+      });
+    }
+
+    // 全部校验通过才切换 —— 这是「写一半的 overlay 永不启用」的唯一保证点。
+    // 注意：这里**故意**不去刷新 activeOverlayDir 的缓存。更新只在重启后生效，
+    // 所以本次进程继续跑基线文件；下一次启动才会读到新的 state.json。
+    const st = { active: ver, previous: prev.active || currentVersion(), at: new Date().toISOString() };
+    const tmpState = `${statePath()}.tmp`;
+    await fsp.mkdir(overlayRoot(), { recursive: true });
+    await fsp.writeFile(tmpState, JSON.stringify(st, null, 2), 'utf8');
+    await fsp.rename(tmpState, statePath());
+
+    const msg = `已更新到 ${ver}，重启后生效`;
+    report({ phase: 'ready', message: msg, latest: ver, bytes: plan.bytes });
+    return { ok: true, status: 'ready', latest: ver, message: msg, bytes: plan.bytes };
+  } catch (e) {
+    // 失败就整目录丢掉：宁可没更新，也不要一个半残的 overlay 混进运行态。
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    const msg = `更新失败：${(e && e.message) || e}`;
+    report({ phase: 'error', message: msg });
+    return { ok: false, status: 'error', message: msg };
+  } finally {
+    applying = false;
+  }
+}
+
+/** 回滚到上一个版本：只改 state.json，不动已经下好的 overlay 目录。 */
+async function rollback() {
+  const st = readState();
+  if (!st.active) return { ok: false, message: '当前没有启用中的更新' };
+  const target = st.previous && st.previous !== st.active ? st.previous : '';
+  const next = { active: /^\d+\.\d+\.\d+$/.test(target) ? target : '', previous: '', at: new Date().toISOString() };
+  await fsp.writeFile(statePath(), JSON.stringify(next), 'utf8');
+  return { ok: true, message: next.active ? `已回滚到 ${next.active}，重启生效` : '已回滚到安装包自带版本，重启生效' };
+}
+
+module.exports = {
+  init, currentVersion, cmpVersion,
+  check, apply, rollback,
+  activeOverlayDir, overlayDirFor, readState, statePath,
+  resolveLocalFile, discoverLatest,
+  // 全量更新（fullUpdate.cjs）要用上一次 check 的结论：src.version + manifest.full 都在里面
+  getLastCheck: () => lastCheck,
+  fullUrlOf,
+};
