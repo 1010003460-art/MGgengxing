@@ -1,0 +1,2851 @@
+"""维度动画 AI Agent 后端（FastAPI + LangChain/LangGraph）
+
+作用：把用户的自然语言指令翻译成「工具调用计划」，由前端执行。
+
+启动方法（在本 server 目录下）：
+  1. 安装依赖：  pip install -r requirements.txt
+  2. 配置密钥：  把 .env.example 复制为 .env，填入你的 API Key 即可
+  3. 启动服务：  uvicorn main:app --port 8787
+  4. 验证：      浏览器打开 http://localhost:8787/api/health 应显示 {"ok":true}
+
+前端会自动探测 http://localhost:8787/api/health，连通后 AI 助手面板徽标从「本地模式」切换为「LangGraph」。
+"""
+from dotenv import load_dotenv
+
+load_dotenv()  # 优先读取同目录 .env 文件里的密钥配置（找不到也不报错）
+
+import os
+import json
+import re
+import time
+import asyncio
+import base64
+import tempfile
+import threading
+import importlib.util
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, UploadFile, File, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+
+from ppt_export import export_project_to_pptx
+from ppt_import import import_pptx_to_scenes, get_system_fonts
+from ppt_agent_ext import (
+    generate as ppt_agent_generate_impl,
+    converter_ready as ppt_agent_ready,
+    PptAgentError,
+)
+from ppt_script_runner import run_script as run_ppt_script
+from ppt_skill import status as ppt_skill_status_impl
+from ppt_html import Page as PptAgentPageOutline
+from aep_import import parse_aep, list_compositions
+from officecli_wrapper import is_available as officecli_available, get_version as officecli_version, find_officecli, OfficeCliNotFound
+from auth_routes import router as auth_router
+from market_routes import router as market_router
+from layer_api import router as layer_router, layer_decompose_enabled, _ark_key
+# 离线语音合成引擎（sherpa-onnx + Kokoro）。模块内部对 sherpa-onnx 做懒导入，
+# 因此这里 import 不会因缺依赖而拖垮后端启动；真正缺依赖时 /api/tts 才会给出明确原因。
+import tts_kokoro
+# 歌曲生成 / 翻唱 / 混编（audio_cover）：独立引擎包。依赖缺失或配置非法时不致命，
+# 仅让该模块不可用，不影响 PPT 生成等核心功能（与 agent/matting 同策略）。
+try:
+    from audio_cover.api import router as audio_cover_router, init as audio_cover_init
+    from audio_cover.config import GlobalConfig as _AudioCoverConfig
+    _AUDIO_COVER_OK = True
+except Exception as _e_ac_imp:  # pragma: no cover - 仅在缺 numpy 等极少见情况下触发
+    audio_cover_router = None
+    audio_cover_init = None
+    _AudioCoverConfig = None
+    _AUDIO_COVER_OK = False
+    print(f"[audio-cover] 模块导入失败，歌曲生成功能将不可用：{_e_ac_imp!r}")
+import db as wancai_db
+import image_models  # 生图/图生图模型白名单唯一真源（零 fastapi 依赖，可裸 python 直测）
+
+# agent 模块依赖 langchain，可能未安装；延迟导入避免阻塞 PPT 导入/导出等核心功能
+def _get_plan_tool_calls():
+    from agent import plan_tool_calls
+    return plan_tool_calls
+
+
+# 抠图模块依赖 onnxruntime/numpy/PIL；同样延迟导入，缺依赖时只关掉抠图，不影响其他功能
+def _matting_available() -> bool:
+    try:
+        from matting import matting_available
+        return matting_available()
+    except Exception:
+        return False
+
+app = FastAPI(title="维度动画 AI Agent")
+
+
+@app.on_event("startup")
+async def _prewarm_agent_job() -> None:
+    """启动期预热后台任务模块（对话框「还原」走它）。
+
+    为什么需要预热：`agent_job` 冷导入实测 **4.4s**（它会拉 langchain / deepseek 等重依赖）。
+    不预热的话，这笔开销会压在**用户第一次点「发送」**那次请求上；服务刚重启时再叠上
+    RAG 初始化，首个 POST 很容易超过前端超时 ⇒ 用户看到「提交失败」，但任务其实已经
+    入队并成功了（真机踩到过：前端 3 次报失败，后端 1 个 job 已经 done）。
+
+    做法：后台线程预热，不阻塞事件循环、不拖慢服务可用；预热失败只打印告警，
+    首次请求仍会懒加载，不影响任何功能。
+    """
+    def _warm() -> None:
+        try:
+            import agent_job  # noqa: F401
+            # 顺手把无头执行器产物准备好（缺 mjs / TS 比 mjs 新都会在这里打包一次）
+            agent_job.ensure_executor_mjs()
+        except Exception as e:  # 预热失败不影响服务（首次请求再懒加载）
+            print(f"[prewarm] agent_job 预热未完成（不影响启动）：{e}")
+
+    threading.Thread(target=_warm, name="prewarm-agent-job", daemon=True).start()
+
+
+# 登录接口（账号密码 / 手机号验证码，密钥在 auth_config.py）
+app.include_router(auth_router)
+# 商城接口（商品 / 订单 / 已购资产 / 钱包，数据落 SQLite）
+app.include_router(market_router)
+# 图片分层（火山引擎方舟 Seedream 5.0 Pro 图层拆分）
+app.include_router(layer_router)
+# 歌曲生成 / 翻唱 / 混编：配置合法才挂载；否则仅打印告警，不阻断后端启动。
+# 注：audio_cover_config.json 含本地路径时（如 separation_python 指向本机 venv），
+# 部署服务器上 validate() 会失败 → 此处捕获后仅禁用该模块，核心功能不受影响。
+if _AUDIO_COVER_OK:
+    try:
+        _ac_cfg = _AudioCoverConfig.load()
+        audio_cover_init(_ac_cfg)
+        app.include_router(audio_cover_router)
+        # 运维通道：云端一键安装 demucs/RVC（白名单步骤，同样走全局 key 鉴权）
+        from audio_cover.admin_setup import router as _ac_admin_router
+        app.include_router(_ac_admin_router)
+        print("[audio-cover] 路由已挂载：/api/audio-cover/*（含 admin 安装通道）")
+    except Exception as _e_ac_cfg:  # pragma: no cover - 配置非法/引擎缺依赖时触发
+        print(f"[audio-cover] 配置/初始化失败，歌曲生成功能将不可用：{_e_ac_cfg!r}")
+
+# 数据库初始化（幂等建表）。失败时不让整个后端挂掉——PPT 生成等核心功能与本库无关，
+# 只把商城标为不可用，并通过 /api/health 暴露出来，便于前端与用户第一时间发现。
+_DB_READY = True
+try:
+    wancai_db.init_db()
+    print(f"[db] SQLite 就绪：{wancai_db.DB_PATH}")
+except Exception as _exc:  # pragma: no cover - 仅在磁盘/权限异常时触发
+    _DB_READY = False
+    print(f"[db] 数据库初始化失败：{_exc!r} —— 商城接口将不可用，其余功能不受影响")
+
+# CORS 白名单：默认仅允许本地开发来源；生产部署通过环境变量 WANCAI_ALLOWED_ORIGINS
+# 注入真实来源（逗号分隔），例如 "https://wancai-editor.app.workbuddy.host"。
+# 注意：allow_credentials=True 时严禁使用 "*"，否则浏览器会拒绝且存在 CSRF 风险。
+_ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("WANCAI_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+] or [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+# ---------- 访问密钥（线上部署用；本地开发默认关闭） ----------
+# 启用条件（满足其一）：环境变量 WANCAI_API_KEY，或模块同目录存在 _api_key.txt（部署包内置）。
+# 启用后，除 /api/health 外的所有 /api/* 请求必须携带 X-Wancai-Key 头
+# （由编辑器 serve.py 反代在服务端注入，浏览器代码不接触密钥）。
+# 本地开发两个条件都不满足 → 校验自动关闭，Vite 代理直连不受影响。
+_API_KEY = os.environ.get("WANCAI_API_KEY", "").strip()
+if not _API_KEY:
+    try:
+        _kf = Path(__file__).resolve().parent / "_api_key.txt"
+        if _kf.exists():
+            _API_KEY = _kf.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+
+@app.middleware("http")
+async def _api_key_guard(request: Request, call_next):
+    if _API_KEY:
+        path = request.url.path
+        if path.startswith("/api/") and path != "/api/health":
+            if request.headers.get("x-wancai-key") != _API_KEY:
+                return JSONResponse(
+                    {"detail": "未授权的访问（缺少或错误的 API 密钥）"},
+                    status_code=401,
+                )
+    return await call_next(request)
+
+
+import time
+from collections import defaultdict
+
+# 简单内存限速（per-IP 令牌桶）。默认 60 次/分钟，可通过 WANCAI_RATE_LIMIT_PER_MIN 调整。
+# 多 worker 部署时各进程独立计数，需配合反向代理(nginx)或 Redis 等集中式限速才能精确。
+_RATE_LIMIT_PER_MIN = int(os.environ.get("WANCAI_RATE_LIMIT_PER_MIN", "60"))
+_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+# 创作者工作台同步「数据面」不走限速 —— 这是批量操作，天然会在一分钟内打满 60 次：
+# 同步 20 张素材 = 20 次正文 PUT + 20 次缩略图 PUT + 文档集合 PUT，编辑器启动对账还要再
+# 拉 20 次缩略图。实测（2026-09-20）同一 IP 全部计入令牌桶 → 后面的请求直接 429，
+# 表现为「缩略图同步静默失败 / 对账补回的素材是空白块」，很难排查。
+# 安全边界：写接口（/api/market/admin/*）必须带 admin token，读接口（/api/market/blob/*）
+# 只能按白名单前缀读不可猜测的随机 key。真正的防滥用靠鉴权，不靠限速。
+_RATE_LIMIT_EXEMPT_PREFIXES = (
+    "/api/market/admin/blob/",
+    "/api/market/admin/docs/",
+    "/api/market/blob/",
+)
+
+# ⚠️ 2026-10-08 实测事故：AI 长任务被**自家令牌桶**误杀。
+# 一次「AI 切分镜」交互会连打 N 次 /api/llm/polish（分批通读，每段一次），
+# 而这些请求与素材同步、模板列表、缩略图拉取**共用同一个 60 次/分 per-IP 桶**。
+# 实测（起后端跑真机门禁）：`POST /api/llm/polish` 连续 429，
+# → 前端 polishText 返回 null → 分镜秒回本地兜底 → 进度横幅一闪而过、
+#   旁白/画面描述/制作备注全部缺失，**而 UI 只会说「AI 不可用或超时」，用户完全不知道是限流**。
+# 多用户共用出口 IP（NAT / 企业网关）时更糟：彼此互相抢桶。
+#
+# 修法 = **分级**，不是全豁免（全豁免会让最烧钱的 AI 接口裸奔）：
+#   · AI 长任务走**独立的高额度桶**（默认 240 次/分，够一次长文稿分批通读 + 多页并行）；
+#   · 防滥用仍由已启用的 `_api_key_guard` 兜底（鉴权才是真防线，见上）；
+#   · 其余接口维持原 60 次/分，不放大既有攻击面。
+_RATE_LIMIT_AI_PREFIXES = (
+    "/api/llm/",
+    "/api/agent/",
+    # 视频抠像必须靠客户端轮询拿进度：90 秒素材要跑 5~10 分钟，
+    # 按 60 次/分算，1.5 秒轮一次就已经吃掉 40 次，再加其它请求必撞 429
+    # （实测：跑到 79/90 帧被掐，前端只会说「查询后台进度失败 429」）
+    "/api/matte/",
+)
+_RATE_LIMIT_AI_PER_MIN = int(os.environ.get("WANCAI_RATE_LIMIT_AI_PER_MIN", "240"))
+_ai_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+
+def _bucket_check(
+    buckets: dict[str, list[float]], client: str, limit: int, now: float
+) -> bool:
+    """令牌桶扣减。返回 True=放行，False=超限。"""
+    bucket = buckets[client]
+    while bucket and bucket[0] < now - 60:
+        bucket.pop(0)
+    if len(bucket) >= limit:
+        return False
+    bucket.append(now)
+    return True
+
+
+@app.middleware("http")
+async def _rate_limit(request: Request, call_next):
+    path = request.url.path
+    if request.method == "OPTIONS" or path == "/api/health":
+        return await call_next(request)
+    if path.startswith(_RATE_LIMIT_EXEMPT_PREFIXES):
+        return await call_next(request)
+    fwd = request.headers.get("x-forwarded-for")
+    client = (
+        fwd.split(",")[0].strip()
+        if fwd
+        else (request.client.host if request.client else "unknown")
+    )
+    now = time.time()
+    is_ai = path.startswith(_RATE_LIMIT_AI_PREFIXES)
+    limit = _RATE_LIMIT_AI_PER_MIN if is_ai else _RATE_LIMIT_PER_MIN
+    buckets = _ai_rate_buckets if is_ai else _rate_buckets
+    if not _bucket_check(buckets, client, limit, now):
+        # ⚠️ 429 正文必须**带上 reason=rate_limited**：前端要靠它区分「被限流」与
+        # 「真挂了/没配 key」，否则一律显示「AI 不可用」→ 用户误以为产品坏了。
+        return JSONResponse(
+            {
+                "detail": f"请求过于频繁，请稍后再试（限 {limit} 次/分钟）",
+                "reason": "rate_limited",
+            },
+            status_code=429,
+        )
+    return await call_next(request)
+
+
+class ChatRequest(BaseModel):
+    message: str
+    context: dict | None = None  # 前端画布上下文（可选）
+    tools: list[dict] | None = None  # 前端注册表全量工具 schema（含动态注册的 officeCLI 等），优先于静态 TOOL_SCHEMAS
+    history: list[dict] | None = None  # 最近对话历史 [{role, content}]，自由对话的多轮上下文（可选）
+    # 面板上手动锁定的执行者："ppt" / "motion"；空/其它值=自动路由（可选）。
+    # 锁定只决定 act 用哪副工具表，不改变越界/闲聊/追问的判定。
+    force_agent: str | None = None
+
+
+class ChatResponse(BaseModel):
+    ok: bool
+    reply: str
+    calls: list[dict]
+    intent: str = "act"  # act=执行 / chat=自由对话 / refuse=越界拒绝
+    # act 时由哪个内置 Agent 执行：ppt=演示文稿（PPT 生成/编辑 + 生图）/ motion=动效导演（动画与画布操作）
+    # 非 act 时为空串。前端据此标注执行者，并对 motion 结果做几何/时间轴自检。
+    agent: str = ""
+    # clarify 的快答候选（前端渲染成按钮，点击=替用户把话补完）。非 clarify 时为空数组。
+    # 2026-09-16：Pydantic response_model 会剥掉未声明字段——漏声明会让 JSON 端点丢 options
+    # （SSE result 帧整包透传不受影响，JSON 回落路径必须在这里声明）。
+    options: list[str] = []
+
+
+class VerifyRequest(BaseModel):
+    message: str          # 触发计划的用户指令
+    calls: list[dict]     # 已执行的工具调用
+    results: list[dict]   # 每步执行结果 [{ok, message}]
+    context: dict | None = None
+
+
+class VerifyResponse(BaseModel):
+    ok: bool
+    advice: str = ""
+
+
+class RepairResponse(BaseModel):
+    ok: bool
+    calls: list[dict] = []
+
+
+class PolishRequest(BaseModel):
+    system: str  # 润色任务的角色与输出格式约定
+    user: str    # 待润色的结构化内容（JSON 字符串）
+    # 走哪一档模型（2026-10-23 新增，默认空＝沿用历史行为 light）。
+    # 为什么需要它：**剧本拆解**由用户明确指定用 DeepSeek-V4.1-Flash（档位标签 ds）。
+    # 此前全靠 `AI_PREFERRED_ROLE=ds` 把 ds 提到链首——那是**全局开关**，一旦有人清空它，
+    # 拆解会静默回落到 GLM，而界面上看不出任何差别（同一句「AI 已拆完」）。
+    # 显式传 role 后，拆解链路与全局偏好解耦；仍走 `_role_chain` 的跨档容错（欠费/限流会换档）。
+    role: str = ""
+
+
+class PolishResponse(BaseModel):
+    ok: bool
+    text: str = ""
+    # 本次**实际生效**的档位与模型名（链路回退后可能不是请求的那一档）。
+    # 前端必须把它写进结果说明里 —— 否则「用的是哪个模型」只能靠猜。
+    role: str = ""
+    model: str = ""
+    error: str = ""
+
+
+# 允许前端指定的档位（白名单）。**不接受任意字符串**：档位名直接决定用哪个账户的密钥，
+# 放开等于把内部配置暴露成一个可枚举的入参。
+_POLISH_ROLES = ("light", "main", "ds")
+
+
+@app.post("/api/llm/polish", response_model=PolishResponse)
+def llm_polish(req: PolishRequest) -> dict:
+    """轻量自由文本润色（分镜旁白/画面描述/剧本拆解）：langgraph 模式才可用，
+    未配 key / 出错时静默返回 ok:false，前端自动回退本地版本。
+
+    `role` 可选："ds" = DeepSeek-V4.1-Flash（剧本拆解专用）、"light" 轻量档（默认）、"main" 主力档。
+    """
+    role = (req.role or "light").strip().lower()
+    if role not in _POLISH_ROLES:
+        # 明确报错而不是悄悄用默认档：写错的档位若能"照常成功"，用户会以为指定生效了
+        return {"ok": False, "text": "", "role": "", "model": "",
+                "error": f"未知档位 {role!r}，可用：{'/'.join(_POLISH_ROLES)}"}
+    try:
+        # 跨档容错（2026-09-17）：此前 `_make_llm("light")` 只取链上第一条，轻量档欠费时
+        # 这里静默退回本地版本（分镜旁白质量下降），而链上第二个账户其实可用。
+        from agent import invoke_text_chain, role_chain_models
+        text, label = invoke_text_chain(role, system=req.system, human=req.user)
+        text = text.strip()
+        # 链上标签是**密钥环境变量名**（AI_DS_API_KEY 等），回给前端既难懂又漏内部配置名；
+        # 这里换成档位名（ds/main/light…），模型名同样取**实际生效**的那条
+        info = role_chain_models(role).get(label) or {}
+        return {"ok": bool(text), "text": text,
+                "role": info.get("tier", ""), "model": info.get("model", "")}
+    except Exception:
+        return {"ok": False, "text": "", "role": role, "model": ""}
+
+
+class StoryboardBriefRequest(BaseModel):
+    text: str = ""
+
+
+@app.post("/api/storyboard/brief")
+def storyboard_brief(req: StoryboardBriefRequest) -> dict:
+    """制作要求（brief）→ 可拼进 system prompt 的一段 + 待拍板清单。
+
+    ⚠️ 解析规则的唯一真源是 `skills/storyboard-v118/loader.py`，本路由只做转发。
+       前端**不许**自己在 JS 里再实现一份解析（必然与后端漂移）。
+    ⚠️ 格式写坏时返回 `ok:false` + `error`（含行号），**不降级成自由文本** ——
+       降级会让用户看到「生成成功」但约束一条都没生效。
+    """
+    from storyboard_brief import inspect_text
+    try:
+        return inspect_text(req.text)
+    except Exception as e:  # noqa: BLE001 - 技能文件缺失等环境问题，如实报
+        return {"ok": False, "mode": "brief", "items": [], "gaps": [], "free": "", "prompt": "",
+                "error": f"制作要求解析器不可用：{e}"}
+
+
+@app.get("/api/storyboard/brief/list")
+def storyboard_brief_list() -> dict:
+    """列出 docs/brief-*.md（界面「载入已有要求」用）。解析失败的条目也列出来并带 error。"""
+    from storyboard_brief import list_briefs
+    try:
+        return {"ok": True, "files": list_briefs()}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "files": [], "error": str(e)}
+
+
+@app.get("/api/storyboard/brief/file")
+def storyboard_brief_file(name: str = "") -> dict:
+    """读一份 brief 文件的正文。
+
+    ⚠️ `name` 来自 URL，属于**不可信输入**。校验逻辑在 `storyboard_brief.safe_brief_path`
+       （唯一真源，可被单测直接覆盖）—— 路由里不再写一份判断，
+       否则两处会分叉：改了这里忘了那里就是一个可读任意文件的洞。
+    """
+    from storyboard_brief import read_brief_file, safe_brief_path
+    path, err = safe_brief_path(name)
+    if err or path is None:
+        return {"ok": False, "text": "", "error": err or "文件名不合法"}
+    text, rerr = read_brief_file(path)
+    if rerr:
+        return {"ok": False, "text": "", "error": rerr}
+    return {"ok": True, "text": text}
+
+
+# /api/health 的进程内缓存（60 秒）。
+# 这个接口被**桌面端启动探测**和前端轮询高频调用，但每一项检查都不便宜：
+# 加载 RAG 语料（fastembed）、构造 LangGraph 工具表、spawn `officecli --version`……
+# 实测每次 ~2.0 秒（2026-11-28：curl 与 node 一致；同机 /docs 只要 4ms、/api/fonts 首次 2.3s 之后 21ms）。
+# 后果不只是慢：桌面端启动探测的超时曾经只有 1.5 秒 → 每次都判「后端未就绪」，
+# 于是所有 /api 返回 503、AI 功能静默不可用，而后端日志里 uvicorn 明明 running。
+# 缓存 60 秒与响应头 `Cache-Control: max-age=60` 同口径；`ok` 不必特殊处理——
+# 进程活着才回得来这个响应，进程死了根本走不到这里。
+_HEALTH_CACHE: dict = {"at": 0.0, "info": None}
+
+
+@app.get("/api/health")
+def health() -> dict:
+    """前端探测用：判断后端是否在线"""
+    now = time.time()
+    if _HEALTH_CACHE["info"] is not None and now - _HEALTH_CACHE["at"] < 60:
+        return dict(_HEALTH_CACHE["info"])  # 拷一份，别让调用方改到缓存
+    info = {"ok": True, "mode": "ppt"}
+    # 精品课 RAG 就绪（fastembed 是否可用 + 包内语料/模型缓存是否齐备）
+    try:
+        import importlib.util
+        fe_ok = importlib.util.find_spec("fastembed") is not None
+        info["fastembed_installed"] = bool(fe_ok)
+        if fe_ok:
+            from courseware_rag import _load, _MODEL_NAME
+            corpus, emb = _load()
+            info["rag"] = {
+                "model": _MODEL_NAME,
+                "corpus_loaded": corpus is not None and emb is not None,
+                "chunks": len(corpus) if corpus else 0,
+            }
+    except Exception as e:  # noqa: BLE001
+        info["rag_error"] = f"{type(e).__name__}: {e}"
+    try:
+        _get_plan_tool_calls()
+        info["mode"] = "langgraph"
+    except Exception:
+        pass
+    try:
+        if officecli_available():
+            info["officecli"] = officecli_version()
+    except Exception:
+        pass
+    try:
+        from agent import llm_summary
+        info["llm"] = llm_summary()  # {"main": "模型名", "light": "模型名|null"}
+    except Exception:
+        pass
+    # AI 可用性总开关（前端据此提前提示「AI 暂不可用」，而不是等用户发指令才报错）。
+    # ai.ok=false 时 ai.reason 给出可行动原因；ai.local=true 表示仍能用本地模式执行常见指令。
+    try:
+        from agent import llm_ready
+        ready = llm_ready()
+        info["ai"] = {
+            "ok": ready,
+            "reason": "" if ready else "后端未配置任何 LLM 密钥（AI_MAIN_API_KEY / ZHIPU_API_KEY / OPENROUTER_API_KEY）",
+            "local": True,  # 即使模型不可用，明确指令仍可由本地确定性解析执行
+        }
+    except Exception as e:
+        # agent 模块整体导入失败（如 langchain 未装）——同样是一种「AI 不可用」
+        info["ai"] = {"ok": False, "reason": f"AI 模块不可用：{e}", "local": True}
+    try:
+        from agent import vision_available
+        v = vision_available()
+        if v:
+            info["vision"] = v  # 视觉理解可用（前端上传图时才生成 AI 描述）
+    except Exception:
+        pass
+    # 生图开关（前端据此决定是否为无图页发起生图请求，避免每页白跑一次 501）
+    info["imagegen"] = bool(image_gen_enabled() and _image_gen_key())
+    # 视频生成（apizero / 海螺 H3 全能参考）是否可用；前端据此决定是否显示「视频生成」入口
+    info["videogen"] = bool(video_gen_enabled())
+    # 抠图（生成透明底）是否可用；前端据此决定生图时要不要带 transparent
+    info["matting"] = bool(info["imagegen"] and _matting_available())
+    # 网图搜索（维基共享资源）是否可用：零密钥、免费，只要后端在线就可用。
+    # 前端据此决定「缺图页」要不要先试免费的真照片，再决定生图/占位框。
+    try:
+        from image_search import search_enabled
+        info["imagesearch"] = bool(search_enabled())
+    except Exception as e:  # noqa: BLE001
+        info["imagesearch"] = False
+        info["imagesearch_error"] = f"{type(e).__name__}: {e}"
+    # 图片分层（方舟图层拆分）是否可用；前端据此决定要不要显示「AI 自动分层」入口
+    info["layer_decompose"] = bool(layer_decompose_enabled() and _ark_key())
+    # 商城数据层（SQLite）是否就绪；未就绪时前端可提示用户
+    info["market"] = {"ready": _DB_READY, "db": str(wancai_db.DB_PATH)}
+    # PPT 模板首页预览：渲染引擎（LibreOffice 跨平台 / PowerPoint COM）+ 模板目录状态。
+    # 前端/运维据此知道「真实预览图能不能出」以及为什么不能出（云端无 soffice / 无模板库）。
+    try:
+        info["style_preview"] = {
+            "engine": _st_engine(),
+            "dir": _st_root(),
+            "dir_readable": os.path.isdir(_st_root()),
+        }
+    except Exception as e:
+        info["style_preview"] = {"error": f"{type(e).__name__}: {e}"}
+    _HEALTH_CACHE["info"] = dict(info)
+    _HEALTH_CACHE["at"] = now
+    return info
+
+
+@app.post("/api/agent/chat", response_model=ChatResponse)
+def chat(req: ChatRequest) -> dict:
+    """核心接口：自然语言 → 工具调用计划 / 对话回复 / 越界拒绝。
+    tools：前端注册表全量 schema（含动态注册的 officeCLI 工具），传入则优先于静态 TOOL_SCHEMAS
+    history：最近对话历史（自由对话的多轮上下文）
+    force_agent：面板上手动锁定的执行者（"ppt"/"motion"，空=自动）"""
+    try:
+        return _get_plan_tool_calls()(req.message, req.context, req.tools, req.history, req.force_agent)
+    except Exception as e:  # langchain 未装 / 其它异常：ok=False + 空 calls（前端走失败态，不套追问马甲）
+        hint = ""
+        if "No module named" in str(e):
+            hint = "（后端 Python 环境缺少 AI 依赖，可在 server 目录执行：pip install -r requirements.txt 后重启后端）"
+        return {"ok": False, "reply": f"AI 服务出错：{e}{hint}", "calls": [], "intent": "act"}
+
+
+# agent 流式版模块依赖（可能未安装；延迟导入与 chat 同策略）
+def _get_plan_tool_calls_stream():
+    from agent import plan_tool_calls_stream
+    return plan_tool_calls_stream
+
+
+@app.post("/api/agent/chat_stream")
+def chat_stream(req: ChatRequest):
+    """SSE 流式版 /api/agent/chat：规划各阶段（叙事→质检→计划）实时推送给前端进度条。
+    事件格式（text/event-stream，每行 data: JSON）：
+      {"kind":"stage","stage":"narrative","detail":"正在做叙事与设计规划…"}
+      {"kind":"result","ok":true,"reply":"…","calls":[...]}   ← 最终结果，随后关流
+    前端解析失败或后端未升级时回落旧 JSON 端点 /api/agent/chat，行为完全兼容。"""
+    import queue as _queue
+    import threading as _threading
+
+    q: "_queue.Queue" = _queue.Queue()
+
+    def on_event(stage: str, detail: str) -> None:
+        q.put(("stage", {"stage": stage, "detail": detail}))
+
+    def run() -> None:
+        try:
+            result = _get_plan_tool_calls_stream()(req.message, req.context, req.tools, on_event, req.history, req.force_agent)
+        except Exception as e:  # langchain 未装 / 其它异常，兜底成一条失败结果
+            # ok=False + intent=act：前端据此识别为「服务故障」（而非 AI 追问），走失败态+重试。
+            # 文案给可行动指引：ModuleNotFoundError 是环境缺依赖，告诉用户/运维装哪几包。
+            hint = ""
+            if "No module named" in str(e):
+                hint = "（后端 Python 环境缺少 AI 依赖，可在 server 目录执行：pip install -r requirements.txt 后重启后端）"
+            result = {"ok": False, "reply": f"AI 服务出错：{e}{hint}", "calls": [], "intent": "act"}
+        q.put(("result", result))
+        q.put(None)  # 关流哨兵
+
+    _threading.Thread(target=run, daemon=True).start()
+
+    def gen():
+        # 先发一条注释行：连接一建立前端就能拿到响应头，确认 SSE 可用
+        yield ": stream-open\n\n"
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            kind, payload = item
+            data = json.dumps({"kind": kind, **payload}, ensure_ascii=False)
+            yield f"data: {data}\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/agent/verify", response_model=VerifyResponse)
+def verify(req: VerifyRequest) -> dict:
+    """反馈循环：前端执行完工具调用后回传结果，LLM 自检失败原因并给一句修复建议。
+    langchain 未安装或后端未配 key 时静默返回空建议，不影响前端流程。"""
+    try:
+        from agent import verify_execution
+        return verify_execution(req.message, req.calls, req.results, req.context)
+    except Exception:
+        return {"ok": False, "advice": ""}
+
+
+@app.post("/api/agent/repair", response_model=RepairResponse)
+def repair(req: VerifyRequest) -> dict:
+    """自动修复一次：把失败步骤回传规划器，拿回**只修失败步骤**的调用。
+    与 /verify 的区别是它产出可执行调用而不是一句话；拿不到调用就返回空，前端如实报错。"""
+    try:
+        from agent import repair_execution
+        return repair_execution(req.message, req.calls, req.results, req.context)
+    except Exception:
+        return {"ok": False, "calls": []}
+
+
+# ---------------- 后台编程 Agent 任务（M2） ----------------
+class AgentJobRequest(BaseModel):
+    prompt: str
+    image: str = ""      # 冷路径：用户上传图片的 dataURL（data:image/...;base64,…）；空串=纯文本动画
+
+
+class AgentJobIdResponse(BaseModel):
+    job_id: str
+    status: str
+
+
+@app.post("/api/agent/job", response_model=AgentJobIdResponse)
+async def agent_job_submit(req: AgentJobRequest) -> dict:
+    """提交一个后台动画生成任务；立即返回 job_id，实际生成在后台异步进行。
+
+    对话框路径：只做程序化动画 / 3D 动画（DeepSeek 后台程序化编码 → Node 无头执行器
+    落成 .webpr 工程文件）。文生/图生视频是界面上独立的视频模块（走 /api/video/generate），
+    不在此对话框路径内。
+
+    ⚠️ 必须 async：submit_job 要在「当前运行的事件循环」上挂 worker。若写成同步 def，
+    FastAPI 会丢进线程池 → 线程内无 loop → worker 起不来 → 任务永久 queued（真实踩过）。"""
+    try:
+        from agent_job import submit_job
+        job_id = await submit_job(req.prompt, req.image or None)
+        return {"job_id": job_id, "status": "queued"}
+    except Exception as e:
+        return {"job_id": "", "status": f"提交失败：{e}"}
+
+
+@app.get("/api/agent/job/{job_id}")
+def agent_job_status(job_id: str) -> dict:
+    """查询任务状态、进度步骤、产物路径。"""
+    from agent_job import get_job
+    j = get_job(job_id)
+    if j is None:
+        return {"job_id": job_id, "status": "not_found"}
+    return j
+
+
+@app.get("/api/agent/job/{job_id}/artifact")
+def agent_job_artifact(job_id: str):
+    """下载任务产物（output.webpr 工程文件内容），供前端把还原结果载入编辑器。
+
+    产物在后端文件系统，前端读不到 → 由这里按 job_id 读出内容回传（application/json）。
+    未完成 / 无产物时返回结构化 error，前端据此提示，不当成空工程。"""
+    from agent_job import get_job
+    j = get_job(job_id)
+    if j is None:
+        return {"error": "not_found"}
+    art = j.get("artifact")
+    if not art or not os.path.exists(art):
+        return {"error": "no_artifact", "status": j.get("status")}
+    try:
+        with open(art, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"读取产物失败：{e}"}
+    return Response(content=content, media_type="application/json")
+
+
+@app.get("/api/agent/jobs")
+def agent_job_list() -> dict:
+    """列出全部任务（内存，重启清空）。"""
+    from agent_job import list_jobs
+    return {"jobs": list_jobs()}
+
+
+class VisionDescribeRequest(BaseModel):
+    image: str          # dataURL（data:image/png;base64,…）或纯 base64
+    prompt: str = ""    # 可选自定义提问；默认生成「素材描述」
+
+
+@app.post("/api/vision/describe")
+def vision_describe(req: VisionDescribeRequest) -> dict:
+    """视觉理解：上传图片返回一句话中文描述（存进素材元数据，供 AI 配图选材时「看懂」图）。
+    模型 glm-4v-flash（智谱免费档）；未配 key / 调用失败返回 ok:false，前端静默降级。"""
+    try:
+        from agent import vision_describe_image
+        return vision_describe_image(req.image, req.prompt)
+    except Exception as e:
+        return {"ok": False, "description": "", "message": f"视觉服务不可用：{e}"}
+
+
+class StyleFromImageRequest(BaseModel):
+    image: str          # dataURL（data:image/png;base64,…）或纯 base64
+
+
+@app.post("/api/style/from_image")
+def style_from_image_ep(req: StyleFromImageRequest) -> dict:
+    """看图选风格：一张风格参考图 → 最接近的内置风格卡（含参考库实测版式几何）+ 图片主色 + 选型理由。
+    与 /api/vision/describe 同一次 VLM 调用的超集（description 字段即素材描述），前端失败时退回旧接口。"""
+    try:
+        from agent import style_from_image
+        return style_from_image(req.image)
+    except Exception as e:
+        return {"ok": False, "description": "", "message": f"风格识别不可用：{e}"}
+
+
+class RestartRequest(BaseModel):
+    confirm: bool = False
+    port: int = 8787
+
+
+@app.post("/api/server/restart")
+def restart_server(req: RestartRequest) -> dict:
+    """自重启：延迟 2 秒后拉起一个新的 uvicorn 进程（同目录/同解释器/同端口），旧进程 1 秒后退出。
+    时序：旧进程 1.2s 退 → 新进程 2s 起动并绑定端口，避免端口占用冲突。
+    用途：改了 server 侧代码后不用回终端手动 Ctrl+C。日志写入 server/_restart.log 便于排查。"""
+    if not req.confirm:
+        return {"ok": False, "message": "确认重启需要 confirm:true。重启期间服务会中断几秒，浏览器侧无需操作，health 会自动恢复。"}
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    server_dir = str(Path(__file__).resolve().parent)
+    log_path = Path(server_dir) / "_restart.log"
+    base_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    creation = base_flags
+    if os.name == "nt":
+        # BREAKAWAY：从父进程的 Job 对象脱离（某些 IDE/沙箱会把子进程挂进 Job，
+        # 父进程退出时连带杀掉整个进程树——不带此标志新进程会陪葬）。Job 不允许脱离时退回基础标志。
+        creation = base_flags | subprocess.CREATE_BREAKAWAY_FROM_JOB
+    log_fh = None
+    try:
+        log_fh = open(log_path, "ab")
+        # ping 当 sleep 用（Windows 无控制台时 timeout 不可用）；2 秒后新进程才绑定端口
+        cmd = f'ping -n 3 127.0.0.1 >nul & "{sys.executable}" -m uvicorn main:app --port {req.port}'
+        try:
+            subprocess.Popen(["cmd", "/c", cmd], cwd=server_dir, creationflags=creation,
+                             stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        except OSError:
+            subprocess.Popen(["cmd", "/c", cmd], cwd=server_dir, creationflags=base_flags,
+                             stdout=log_fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    except Exception as e:
+        return {"ok": False, "message": f"拉起新进程失败，旧进程未退出（可用 start_dev.bat 手动重启）：{e}"}
+
+    def _exit() -> None:
+        time.sleep(1.2)
+        os._exit(0)
+
+    threading.Thread(target=_exit, daemon=True).start()
+    return {"ok": True,
+            "message": f"新进程已排定（端口 {req.port}），旧进程即将退出。约 3~5 秒后 /api/health 恢复；若长时间未恢复，查看 server/_restart.log 或用 start_dev.bat 手动启动。"}
+
+
+@app.get("/api/fonts")
+def list_fonts() -> dict:
+    """前端字体面板：本机已安装字体家族列表（系统目录 + 用户目录，中文名优先展示）"""
+    return {"ok": True, "fonts": get_system_fonts()}
+
+
+# ============== 调试用：前端渲染帧 PNG 保存（视觉对比测试用） ==============
+
+class DebugPngRequest(BaseModel):
+    name: str   # 文件名（不含扩展名），如 slide01
+    dataUrl: str  # data:image/png;base64,...
+
+
+@app.post("/api/debug/save_png")
+def debug_save_png(req: DebugPngRequest) -> dict:
+    """把前端渲染的帧 PNG（base64 dataURL）保存到 server/_math_app_png/<name>.png"""
+    import base64
+    safe = "".join(c for c in req.name if c.isalnum() or c in "_-").strip() or "frame"
+    data = req.dataUrl
+    if "," in data:
+        data = data.split(",", 1)[1]
+    out_dir = Path(__file__).parent / "_math_app_png"
+    out_dir.mkdir(exist_ok=True)
+    out_path = out_dir / f"{safe}.png"
+    out_path.write_bytes(base64.b64decode(data))
+    return {"ok": True, "path": str(out_path), "size": out_path.stat().st_size}
+
+
+@app.post("/api/debug/save_file")
+def debug_save_file(req: DebugPngRequest) -> dict:
+    """把前端生成的文件（base64 dataURL）保存为 server/<name>.pptx（PPT 往返测试用）"""
+    import base64
+    safe = "".join(c for c in req.name if c.isalnum() or c in "_-").strip() or "file"
+    data = req.dataUrl
+    if "," in data:
+        data = data.split(",", 1)[1]
+    out_path = Path(__file__).parent / f"{safe}.pptx"
+    out_path.write_bytes(base64.b64decode(data))
+    return {"ok": True, "path": str(out_path), "size": out_path.stat().st_size}
+
+
+@app.get("/api/debug/math_import_result")
+def debug_math_import_result():
+    """返回 server/_math_import_result.json（视觉对比测试用：预解析的 PPT 导入结果）"""
+    import json as _json
+    p = Path(__file__).parent / "_math_import_result.json"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="import result not generated")
+    return _json.loads(p.read_text(encoding="utf-8"))
+
+
+@app.get("/api/debug/capture_script")
+def debug_capture_script(file: str = "_capture_scenes.js"):
+    """返回 server/ 下捕获脚本原始文本（视觉对比测试用）。
+    注意：不能经 Vite 的 /server/ 路径取，会被注入 HMR import 语句导致 eval/内联执行报语法错误。"""
+    from fastapi.responses import PlainTextResponse
+    # 仅允许 server 目录下的 _capture_*.js，防止路径穿越
+    if not file.startswith("_capture_") or not file.endswith(".js") or "/" in file or "\\" in file:
+        raise HTTPException(status_code=400, detail="invalid file")
+    p = Path(__file__).parent / file
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="capture script not found")
+    return PlainTextResponse(p.read_text(encoding="utf-8"))
+
+
+# ============== PPT 导出（OfficeCLI） ==============
+
+class PptExportRequest(BaseModel):
+    """PPT 导出请求体"""
+    project: dict
+    pptConfig: dict = {}
+
+
+@app.post("/api/export/ppt")
+def export_ppt(req: PptExportRequest):
+    """使用 OfficeCLI 导出 PPTX 文件。
+
+    请求体：{ project: {...}, pptConfig: {...} }
+    返回：PPTX 文件流（application/vnd.openxmlformats-officedocument.presentationml.presentation）
+    """
+    if not officecli_available():
+        raise HTTPException(
+            status_code=503,
+            detail="OfficeCLI 未安装。请运行: npm install -g @officecli/officecli",
+        )
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="wancai_ppt_out_") as tmp:
+            out_path = Path(tmp) / "export.pptx"
+            export_project_to_pptx(req.project, req.pptConfig, out_path)
+            filename = req.project.get("name", "presentation")
+            safe_name = "".join(c for c in str(filename) if c not in r'\/:*?"<>|').strip() or "presentation"
+            # HTTP 头只支持 latin-1，中文文件名需用 RFC 5987 编码
+            ascii_fallback = safe_name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+            encoded_name = quote(f"{safe_name}.pptx", safe="")
+            # 在临时目录清理前把文件读入内存
+            file_bytes = out_path.read_bytes()
+            return Response(
+                content=file_bytes,
+                media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                headers={"Content-Disposition": f"attachment; filename=\"{ascii_fallback}.pptx\"; filename*=UTF-8''{encoded_name}"},
+            )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"PPT 导出失败: {e}")
+
+
+# ============== 语音转文字（faster-whisper 优先，openai-whisper 回退） ==============
+# 引擎：装了 faster-whisper 就走它（CTranslate2 int8）。实测同一条 46.7s 配音、同一台机器同一时段：
+#   faster-whisper int8 12.6s / openai-whisper 44.4s —— 3.5 倍，识别文本逐字一致。
+#   没装则回退 openai-whisper，行为与升级前完全一致。
+# 模型默认 small，可用环境变量 WHISPER_MODEL 切换 base/medium。
+#   首次使用自动下载：faster 走 ~/.cache/huggingface（≈464MB），openai 走 ~/.cache/whisper（≈461MB）
+# ⚠️ 为什么默认 small 而不是 base：实测同一段音频，base 会把「语音合成」听成「以音和成 / 语音和成」（错字），
+#   small 能正确输出「语音合成」。字幕错字要人工逐个改，代价远大于多等几秒。若只处理超长录音、更在意速度，
+#   可设 WHISPER_MODEL=base 换回（转写快约 1.7 倍，首次下载 145MB）。
+# 懒加载：只在第一次调用 /api/asr 时才载入模型，不影响后端启动速度
+
+_asr_model = None
+_asr_model_name: str | None = None
+_asr_engine: str | None = None   # "faster" | "openai"
+
+
+def _asr_pick_engine() -> str | None:
+    """按可用性挑引擎：faster-whisper 优先，其次 openai-whisper，都没装返回 None。"""
+    if importlib.util.find_spec("faster_whisper") is not None:
+        return "faster"
+    if importlib.util.find_spec("whisper") is not None:
+        return "openai"
+    return None
+
+
+def _get_asr_model():
+    """懒加载 ASR 模型，返回 (model, engine)；两个引擎都没装时抛出友好错误"""
+    global _asr_model, _asr_model_name, _asr_engine
+    name = os.environ.get("WHISPER_MODEL", "small")
+    if _asr_model is not None and _asr_model_name == name:
+        return _asr_model, _asr_engine
+    engine = _asr_pick_engine()
+    if engine == "faster":
+        from faster_whisper import WhisperModel
+        # int8：同精度下比 fp32 快 4×（实测同一段 46.7s 配音：12.6s vs 50.5s）
+        # cpu_threads 封顶 8：官方 CPU 基准就是 8 线程；20 核全开反而互相抢线程
+        _asr_model = WhisperModel(name, device="cpu", compute_type="int8",
+                                  cpu_threads=min(8, os.cpu_count() or 4))
+    elif engine == "openai":
+        import whisper
+        _asr_model = whisper.load_model(name)
+    else:
+        raise HTTPException(status_code=503,
+                            detail="后端未安装识别引擎：pip install -U faster-whisper")
+    _asr_model_name = name
+    _asr_engine = engine
+    return _asr_model, _asr_engine
+
+
+# transcribe 串行锁：whisper 实例非重入，并发转写会互相抢内存/线程池
+_asr_lock = threading.Lock()
+# 排队上限（秒）：拿不到锁就**立刻报错**，不在这里无限等。
+# ⚠️ 为什么必须有上限：前端超时/用户关页面后，服务端那次 whisper 仍在跑并占着锁；
+#    旧实现用阻塞式 `with _asr_lock`，后续请求会静静排队到天荒地老 → 前端「识别中…」
+#    永远转圈、且**没有任何报错**（用户实测现象）。宁可回一句「有任务在跑」。
+_ASR_LOCK_WAIT = 3.0
+
+
+def _asr_transcribe_sync(audio_path: str) -> dict:
+    """取模型 + 转写（整体在线程池里跑，供 asyncio.to_thread 调用）。
+
+    ⚠️ 两件事都必须在线程里做，缺一不可：
+       ① **加载模型**：首次 `whisper.load_model()` 要几秒。修前它写在事件循环里，
+          实测首次请求会让同进程接口卡 5.3 秒（探针读到 5341ms 尖峰）。
+       ② **转写本身**：whisper 是阻塞式本地推理，直接在协程里调用会把事件循环
+          冻死整个转写时长（进程内心跳实测：最大漂移 4745ms ≈ 转写耗时）。
+    """
+    # ⚠️ 锁必须带超时：拿不到就报错，不能让请求静静排队（前端会一直转圈且无报错）
+    if not _asr_lock.acquire(timeout=_ASR_LOCK_WAIT):
+        raise HTTPException(status_code=409, detail="已有识别任务在进行中，请等它结束后重试")
+    try:
+        model, engine = _get_asr_model()
+        # initial_prompt 用简体中文引导，避免模型把普通话输出成繁体
+        prompt = "以下是简体中文普通话的语音转写。"
+        if engine == "faster":
+            # beam_size=1 + temperature=0：不做束搜索、不跑温度回退链。
+            # 实测同一段「重复语音」（同一句循环 10 遍）：全默认 165~295s —— 置信度低会一路回退到
+            # temperature=1.0，而 temperature>0 时 best_of=5 还要采样 5 遍；这样设 30~40s。
+            # 真实连续配音不受影响（温度命中一直是 0.0），这里只是兜住最坏情况。
+            segs, info = model.transcribe(audio_path, initial_prompt=prompt, beam_size=1,
+                                          temperature=0, condition_on_previous_text=False)
+            # ⚠️ faster-whisper 返回的是**生成器**，不 list() 等于没跑（会静默返回空结果）
+            segs = list(segs)
+            return {"language": info.language,
+                    "segments": [{"start": s.start, "end": s.end, "text": s.text} for s in segs]}
+        # 回退 openai-whisper：fp32（本机为 CPU 版 torch，fp16 不支持）；
+        # word_timestamps 关闭（分段级时间戳足够做字幕）
+        return model.transcribe(audio_path, fp16=False, initial_prompt=prompt)
+    finally:
+        _asr_lock.release()
+
+
+def _asr_model_cached(name: str) -> bool:
+    """模型是否已下载到本地。两个引擎的缓存落点不同，按实际引擎判断。"""
+    if _asr_pick_engine() == "faster":
+        # CTranslate2 走 HuggingFace Hub 缓存：models--Systran--faster-whisper-small
+        return (Path.home() / ".cache" / "huggingface" / "hub"
+                / f"models--Systran--faster-whisper-{name}").exists()
+    return (Path.home() / ".cache" / "whisper" / f"{name}.pt").exists()
+
+
+@app.get("/api/asr/status")
+def asr_status():
+    """识别引擎就绪度（前端在开跑**之前**探一次，避免「转圈十分钟才报错」）。
+
+    只做只读探测，不加载模型、不触发下载：
+      installed=false → 两个引擎都没装，识别**必然**失败 → 前端立刻给明确文案
+      model_cached=false → 首次调用要静默下载几百 MB（表现为长时间无响应），前端可提示
+      engine → "faster" / "openai"，排查「到底走的哪条路径」
+    """
+    engine = _asr_pick_engine()
+    name = os.environ.get("WHISPER_MODEL", "small")
+    return {
+        "ok": engine is not None,
+        "installed": engine is not None,
+        "engine": engine or "",
+        "model": name,
+        "model_cached": _asr_model_cached(name) if engine else False,
+        "detail": "" if engine else "后端未安装识别引擎：pip install -U faster-whisper",
+    }
+
+
+# 音频魔数白名单（防任意文件上传）：mp3 / wav / ogg / flac / m4a / webm / mp4 等常见容器
+def _looks_like_audio(data: bytes) -> bool:
+    if len(data) < 12:
+        return False
+    if data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return True  # mp3
+    head4 = data[:4]
+    if head4 in (b"RIFF", b"OggS", b"fLaC", b"FORM"):
+        return True  # wav / ogg / flac / aiff
+    if data[4:8] == b"ftyp":
+        return True  # m4a / mp4 / mov
+    if head4 == b"\x1a\x45\xdf\xa3":
+        return True  # webm / mkv
+    return False
+
+
+@app.post("/api/asr")
+async def asr_transcribe(file: UploadFile = File(...)):
+    """语音转字幕：上传音频文件，返回带时间戳的分段。
+
+    返回: {"ok": True, "language": "zh", "segments": [{"start": 0.0, "end": 1.2, "text": "..."}]}
+    时间单位：秒，相对音频开头。
+    """
+    contents = await file.read()
+    if not _looks_like_audio(contents):
+        raise HTTPException(status_code=400, detail="无法识别的音频格式（支持 mp3/wav/m4a/ogg/flac/webm）")
+    if len(contents) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="音频文件过大（>200MB）")
+
+    suffix = Path(file.filename or "audio.wav").suffix or ".wav"
+    with tempfile.TemporaryDirectory(prefix="wancai_asr_") as tmp:
+        in_path = Path(tmp) / f"input{suffix}"
+        in_path.write_bytes(contents)
+        try:
+            # ⚠️ 取模型与转写整体放线程池：加载要几秒、转写要几秒，任一留在事件循环里
+            #    都会把后端冻住（首次请求实测 5.3s、转写期间实测 4.7s）
+            result = await asyncio.to_thread(_asr_transcribe_sync, str(in_path))
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"语音识别失败: {e}")
+
+    segments = [
+        {"start": round(float(s["start"]), 3), "end": round(float(s["end"]), 3), "text": str(s["text"]).strip()}
+        for s in result.get("segments", [])
+        if str(s.get("text", "")).strip()
+    ]
+    return {"ok": True, "language": result.get("language", ""), "segments": segments}
+
+
+# ============== 数字人语音（edge-tts 微软神经语音，免费无需密钥） ==============
+# 需要联网调用微软在线服务；生成真实 MP3，前端作为普通 upload 音频轨使用（可导出、可语音转字幕）
+
+# 音色名白名单格式：zh-CN-XiaoxiaoNeural / zh-CN-liaoning-XiaobeiNeural 等
+_VOICE_RE = re.compile(r"^[a-z]{2}(?:-[a-zA-Z]{2,12}){1,3}-\w+Neural$")
+
+
+class TtsRequest(BaseModel):
+    text: str
+    voice: str = "zh-CN-XiaoxiaoNeural"
+    rate: int = 0  # 语速百分比：-50 ~ +50，0=正常
+    # 引擎覆盖：不填 / "auto" = 沿用服务端 TTS_ENGINE 策略；"edge"/"kokoro" = 本次强制用该引擎。
+    # 存在的意义是**可验证**：不做覆盖的话，云端"离线引擎到底能不能真合成"只能靠 available 字段
+    # 猜（那只是"文件在不在"），没法真跑一遍给证据。前端不传即保持原行为。
+    engine: str | None = None
+
+
+# AI 生图主视觉 + 视觉质检环。
+# 默认关闭（IMAGE_GEN 未开启时 /api/image/gen 返回 501）——原因：生图有成本与延迟，
+# 没开时前端 make_ppt 对无图页用程序化几何装饰兜底，观感不受影响，行为与升级前完全一致。
+# 开启：在 server/.env 设 IMAGE_GEN=1 + GITEE_API_KEY=xxx（平台见下），后端热重载即可。
+#   · 文生图（PPT 配图）：Gitee AI 模力方舟 GLM-Image
+#   · 图生图（按指令改图）：Gitee AI 模力方舟 Qwen-Image-Edit
+#   两者都是 OpenAI 兼容接口，换平台/换模型只需改 IMAGE_GEN_BASE_URL / IMAGE_GEN_MODEL / IMAGE_EDIT_MODEL。
+# 契约：入参 {prompt, width, height, style_color} → 返回 {ok, b64, mime}（统一转 base64，避免外链过期）。
+# 生成后由前端调 /api/image/qa 做视觉质检（水印/模糊/不相关），不合格追加修正词重试一次。
+# QA 由 IMAGE_QA 开关控制（默认关），依赖视觉模型（VISION_MODEL / VISION_API_KEY / VISION_BASE_URL）。
+@app.get("/api/ppt/template_bg/{fname}")
+def template_bg(fname: str):
+    """内置风格锚定模板的封面底图（已清空文字的装饰层）。
+    文件名白名单：cover_NN / cover_NN.png / subject_cover_NN[.png]——
+    前端 style.cover 存的是不带扩展名的 id（实测曾因强制 .png 全匹配而 400 静默失效）。"""
+    import re as _re
+    m = _re.fullmatch(r"((?:subject_)?cover_\d{2})(?:\.png)?", fname)
+    if not m:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style_kit", "covers", m.group(1) + ".png")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="底图不存在（可运行 server/style_kit/export_covers.py 生成）")
+    return FileResponse(path, media_type="image/png")
+
+
+# ---------- 分镜风格：自定义 PPT 模板（默认 D:\PPT模板\PPT风格）----------
+# 抽卡算法零新写，全部复用 style_kit 现成脚本（配色 extract_styles / 几何 extract_layouts /
+# 夹取与签名 build_builtin），细节与安全边界见 server/style_templates.py。
+from style_templates import (  # noqa: E402  （紧跟使用处，避免启动期引入无关依赖）
+    list_templates as _st_list,
+    extract_card as _st_card,
+    import_pptx as _st_import,
+    clear_cache as _st_clear,
+    render_preview as _st_preview,
+    engine_info as _st_engine,
+    root_dir as _st_root,
+)
+
+
+@app.get("/api/ppt/styles/custom")
+def ppt_styles_custom(dir: str = None):
+    """列出自定义 PPT 模板（只 stat，不抽卡；291 个约几十毫秒）。
+    目录不可读时返回 ok:false + reason，前端风格面板据此降级为「仅内置风格」。
+
+    `dir`：相对模板根目录前缀（如 "PPT风格/模板"），只取该子目录；
+    命中后剔除纯数字命名 / 含「图表」的占位文件（sever/style_templates._name_excluded）。"""
+    return JSONResponse(_st_list(dir))
+
+
+@app.get("/api/ppt/styles/preview/{dir_id}")
+def ppt_styles_preview(dir_id: str):
+    """模板**真实首页预览图**：渲染 pptx 第 1 页 → PNG（落盘缓存）。
+
+    渲染引擎自动探测：LibreOffice headless（跨平台，云端 Linux 走这条）
+                     → 退化到 Windows PowerPoint COM。
+    为什么不是 SVG 示意图：用户 2026-10-03 明确要求「真实的 PPT 模板首页预览展示」——
+    只有真渲染图才能让用户一眼认出「这是哪套模板」（15 张 SVG 色块长得都一样）。
+    渲染 ~2-8s/张、首次才跑（之后读缓存毫秒级）；失败/无引擎/无模板库 → 404 + 原因，
+    前端**回退 SVG 示意图**（不空白，也不静默换图）。"""
+    r = _st_preview(dir_id)
+    if not r.get("ok") or not r.get("path"):
+        raise HTTPException(status_code=404, detail=r.get("reason") or "预览不可用")
+    return FileResponse(r["path"], media_type="image/png")
+
+
+@app.get("/api/ppt/styles/engine")
+def ppt_styles_engine():
+    """诊断：当前后端能用哪个渲染引擎出模板首页图（供运维/前端排查「线上真图为什么不显示」）。
+
+    线上 Linux 若返回 kind:''，就在该机器 `apt-get install -y libreoffice-impress`，
+    或用环境变量 `SOFFICE_BIN` 指向 soffice 绝对路径，然后重启后端。"""
+    e = _st_engine()
+    return JSONResponse({
+        "ok": bool(e.get("kind")),
+        "engine": e.get("kind") or "",
+        "path": e.get("path") or "",
+        "reason": e.get("reason", ""),
+        "template_dir": _st_root(),
+        "template_dir_readable": os.path.isdir(_st_root()),
+    })
+
+
+@app.get("/api/ppt/styles/custom/{dir_id}/card")
+def ppt_styles_custom_card(dir_id: str):
+    """把某个模板抽成风格卡（实测 0.2~0.6s，结果落盘缓存，按 size+mtime 失效）。
+    抽不出（加密/坏文件/纯图片模板）返回 ok:false + reason —— 前端灰显，不静默套别的风格。"""
+    return JSONResponse(_st_card(dir_id))
+
+
+@app.post("/api/ppt/styles/import")
+async def ppt_styles_import(file: UploadFile = File(...), dir: str = None):
+    """上传自定义 PPT 模板（.pptx / .potx）→ 落盘 <uuid>/<原名> → 返回列表项。
+
+    ⚠️ 2026-10-04：原来先`data = await file.read()` **把整个文件读进内存**，
+    之后才在 style_templates 里查 `len(data) > 200MB` → 上传 2GB 文件会**先 OOM 再返回 400**
+    （校验顺序错了，等于没校验）。现在**读之前**先按 Content-Length 拒掉超大请求，
+    读进来后再复核一次（不信任 header，防伪造）。
+
+    `dir`：可选，相对模板根目录的子目录前缀（如 "PPT风格/模板"）。工作台
+    「素材管理 / PPT模板」上传必须带上，否则文件落到根目录、而列表读的是子目录
+    ⇒ 接口返回 200 但列表里永远看不到（2026-10-08 实测）。"""
+    MAX_BYTES = 200 * 1024 * 1024
+    # ① 读之前先拒（拿得到 Content-Length 时）—— 拦掉绝大多数超大上传，不进内存
+    declared = file.headers.get("content-length") if file.headers else None
+    try:
+        if declared is not None and int(declared) > MAX_BYTES:
+            return JSONResponse(
+                {"ok": False, "reason": f"模板文件超过 200MB（{int(declared) / 1048576:.0f}MB）—— 模板不该这么大，请换一个"},
+                status_code=400,
+            )
+    except (TypeError, ValueError):
+        pass
+    data = await file.read(MAX_BYTES + 1)  # ② 最多读 MAX+1 字节，多一个字节就够判定超限
+    if len(data) > MAX_BYTES:
+        return JSONResponse(
+            {"ok": False, "reason": "模板文件超过 200MB —— 模板不该这么大，请换一个"},
+            status_code=400,
+        )
+    r = _st_import(file.filename or "", data, dir)
+    return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+
+@app.post("/api/ppt/styles/refresh")
+def ppt_styles_refresh():
+    """清空抽卡缓存（模板批量替换后调一次）。"""
+    return JSONResponse({"ok": True, "cleared": _st_clear()})
+
+
+# ---------- 精品课参考库（D:\PPT模板 预转换产物，供 AI 参考真实课件排版与内容）----------
+# 产物由 server/style_kit/extract_courseware.py（PDF→markdown+排版规范）与
+# extract_pptx_spec.py（pptx→动画/组合/层级规范）生成。目录不存在时优雅返回空。
+_COURSEWARE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style_kit", "courseware")
+
+
+def _courseware_safe(rel: str) -> str:
+    """把相对路径限制在 courseware 目录内，防目录穿越"""
+    rel = (rel or "").replace("\\", "/").lstrip("/")
+    if rel.startswith("..") or "/../" in rel or rel == "..":
+        raise HTTPException(status_code=400, detail="非法路径")
+    full = os.path.normpath(os.path.join(_COURSEWARE_DIR, rel))
+    if not full.startswith(os.path.normpath(_COURSEWARE_DIR)):
+        raise HTTPException(status_code=400, detail="非法路径")
+    return full
+
+
+@app.get("/api/courseware/list")
+def courseware_list():
+    """精品课参考库索引（课题清单）。未生成产物时返回空列表，不报错。"""
+    p = os.path.join(_COURSEWARE_DIR, "courseware_index.json")
+    if not os.path.isfile(p):
+        return JSONResponse({"count": 0, "items": [],
+                             "hint": "尚未生成，运行 server/style_kit/extract_courseware.py"})
+    try:
+        with open(p, encoding="utf-8") as f:
+            return JSONResponse(json.load(f))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"索引读取失败：{e}")
+
+
+@app.get("/api/courseware/md")
+def courseware_md(path: str):
+    """按相对路径读单篇参考 markdown（如 md/数学/数轴_课件.md）"""
+    full = _courseware_safe(path)
+    if not os.path.isfile(full):
+        raise HTTPException(status_code=404, detail="参考文档不存在")
+    try:
+        with open(full, encoding="utf-8") as f:
+            text = f.read()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取失败：{e}")
+    return JSONResponse({"path": path, "md": text})
+
+
+@app.get("/api/courseware/spec")
+def courseware_spec():
+    """两份规范：精品课排版规范 + pptx 结构规范（动画/组合/层级）。缺哪个返回 null。"""
+    out = {}
+    for key, fn in (("typography", "courseware_typography.json"),
+                    ("structure", "pptx_structure_spec.json")):
+        p = os.path.join(_COURSEWARE_DIR, fn)
+        val = None
+        if os.path.isfile(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    val = json.load(f)
+            except Exception:
+                val = None
+        out[key] = val
+    return JSONResponse(out)
+
+
+class ImageQaRequest(BaseModel):
+    image: str  # 生成图：dataURL / 裸 base64 / http(s) url
+    prompt: str = ""  # 生图提示词（辅助判断主题相关性）
+
+
+@app.post("/api/image/qa")
+def image_qa(req: ImageQaRequest):
+    """生图视觉质检环：对 AI 生成的配图做视觉校验（水印/模糊/不相关/破损）。
+    由 IMAGE_QA 开关控制；开关关或无 key 时返回 {ok:true, skipped:true} 直接放行。
+    依赖 OpenAI 兼容视觉模型；异常时后端也优雅放行（不阻断生成）。
+
+    ⚠️ **必须是同步 `def`，不要改回 `async def`**（2026-11-04 实测）：
+       这里调的是**阻塞**的 OpenAI SDK。写成 `async def` 就等于在事件循环里阻塞 ——
+       实测前端 4 路并发请求时，4 条连接在 ~360s 被服务端重置（WinError 10054），
+       且 `/api/health` **完全无响应**（整站像挂了）。改成同步 `def` 后 FastAPI 会把它
+       丢进线程池（anyio，默认 40 线程），并发才真的并发，事件循环也不会被占住。
+       v4.1-flash 单页实测 19~510s（无稳定上界），这条差别不是理论问题。"""
+    from vision_check import vision_check_available, vision_check_image
+    if not vision_check_available():
+        return {"ok": True, "skipped": True, "issues": []}
+    return vision_check_image(req.image, req.prompt)
+
+
+class PageQaRequest(BaseModel):
+    image: str  # 整页渲染截图：dataURL / 裸 base64 / http(s) url
+    brief: str = ""  # 本页应有的文字内容（标题+要点），让模型能判断要点是否被裁掉
+    # 2026-11-04：两档式质检（C 方案）。fast = 快模型全覆盖初检，deep = v4.1 只复审缺陷页。
+    # 缺省 deep = 与改造前逐字节一致（旧前端不传这个字段时行为不变）。
+    tier: str = "deep"
+
+
+@app.post("/api/vision/qa_page")
+def vision_qa_page(req: PageQaRequest):
+    """生成后多模态质检：对**一整页幻灯片渲染截图**做排版质检（裁切/重叠/压字/出界/空白/图文不搭）。
+
+    与 /api/image/qa 的分工：那是"给配图找文字"，这是"看整页排版对不对" ——
+    页面本来就全是文字，所以**没有 has_text 硬性拉回**（套用配图口径会 100% 误判）。
+    共用 IMAGE_QA 开关与视觉模型；开关关/无 key/异常一律 {ok:true} 放行，绝不阻断生成。"""
+    from vision_check import vision_check_available, vision_check_page
+    if not vision_check_available():
+        return {"ok": True, "skipped": True, "issues": []}
+    return vision_check_page(req.image, req.brief, tier=req.tier)
+
+
+class PageScoreRequest(BaseModel):
+    image: str  # 整页渲染截图：dataURL / 裸 base64 / http(s) url
+    # 打分**只回显**、不驱动修复，所以固定用快档（`fast`）：没有理由为一张即将被重排的页
+    # 等 v4.1 上百秒。传 deep 才走 v4.1（保留给将来需要高精度抽检的场景）。
+    tier: str = "fast"
+
+
+@app.post("/api/vision/score_page")
+def vision_score_page(req: PageScoreRequest):
+    """四维质量打分（**只读回显**，R1-P0-2）：layout / readability / visual_design / consistency + overall。
+
+    与 /api/vision/qa_page 的分工：qa_page 是**二值判定 + 缺陷类别**（驱动自动修复）；
+    本端点是**连续质量分**（让用户看到"这份 PPT 视觉分0.78、最弱是可读性"），**不改任何内容**。
+    ⚠️ 刻意**不接** WANCAI_QUALITY_LOOP：那个开关管的是"按分数自动改写 pptx"，
+       与「只回显」是两件事，不该共用一个开关（否则关掉自动改就也看不到分数了）。
+    共用 IMAGE_QA 开关与视觉模型；开关关/无 key/异常一律优雅放行，绝不阻断生成。"""
+    from vision_check import vision_check_available, vision_score4
+    if not vision_check_available():
+        return {"ok": True, "skipped": True}
+    return vision_score4(req.image, tier=req.tier)
+
+
+class ContentQaRequest(BaseModel):
+    # [{"page": int, "title": str, "points": [str, ...]}, ...]
+    pages: list = []
+
+
+@app.post("/api/vision/qa_content")
+def vision_qa_content(req: ContentQaRequest):
+    """内容 / 连贯质检（**只读回显**，补 PPTEval 的 content + coherence 两维）。
+
+    与 /api/vision/qa_page（看像素的二值判定）**互补**：本端点**不看截图**，只看逐页文本
+    （标题+要点）。一页「内容空洞但排版精美」视觉分很高 —— 只有本端点能发现。
+    ⚠️ 只回显 + 如实报告，**不触发任何自动修改**：内容问题不是确定性重排能修的，
+       自动改写会伤到用户原意（比不改更糟）。
+    共用 IMAGE_QA 开关与模型密钥；开关关 / 无 key / 异常一律优雅放行，绝不阻断生成。"""
+    from content_score import content_qa_available, score_content
+    if not content_qa_available():
+        return {"ok": True, "skipped": True, "reason": "未配置模型密钥", "pages": [], "coherence": None}
+    return score_content(req.pages or [])
+
+
+# ---------- AI 生图 / 图生图（Gitee AI 模力方舟，OpenAI 兼容）----------
+
+# GLM-Image 只认固定档位尺寸，其余一律 400「参数无效 'size'」（2026-09 实测白名单）。
+# 前端给的是版式像素框，这里按宽高比取最接近的一档。
+_IMAGE_SIZES = [(1024, 1024), (1024, 768), (1024, 576), (768, 1024), (576, 1024), (512, 512)]
+
+# 默认服务：Gitee AI（https://ai.gitee.com/v1）。换平台只需改下面三个环境变量。
+_IMAGE_DEFAULT_BASE = "https://ai.gitee.com/v1"
+# ⚠️ 默认模型**不在这里写字面量**：真源在 `image_models.py`（选择器与白名单共用一份），
+#    写两份的结果是「下拉里有一个后端不认的模型」或「改了默认值选择器不跟着变」。
+_IMAGE_DEFAULT_MODEL = image_models.DEFAULT_T2I          # 文生图
+_IMAGE_EDIT_DEFAULT_MODEL = image_models.DEFAULT_I2I     # 图生图
+
+
+def image_gen_enabled() -> bool:
+    """/api/image/gen 是否启用（默认关：生图有成本与延迟，未开启时前端走程序化装饰）"""
+    return (os.getenv("IMAGE_GEN") or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def _image_gen_key() -> str:
+    """生图密钥：IMAGE_GEN_API_KEY 优先 → GITEE_API_KEY → ZHIPU_API_KEY（兼容旧 CogView 配置）"""
+    return (os.getenv("IMAGE_GEN_API_KEY") or os.getenv("GITEE_API_KEY") or os.getenv("ZHIPU_API_KEY") or "").strip()
+
+
+def _image_gen_base() -> str:
+    return (os.getenv("IMAGE_GEN_BASE_URL") or _IMAGE_DEFAULT_BASE).rstrip("/")
+
+
+def _image_gen_model() -> str:
+    """当前默认文生图模型（来自 `image_models` 白名单首位，不再单独读 env）"""
+    return image_models.models_for("t2i", os.environ)[0]
+
+
+@app.get("/api/image/models")
+async def image_models_catalog():
+    """前端「模型选择器」的唯一数据源。
+
+    `enabled=false` 表示生图开关/密钥没配好 —— 选择器仍然列出**已配置**的模型
+    （让人看得见"配好了能用哪些"），但前端会把整块标成不可用，不会假装能生成。
+    """
+    cat = image_models.catalog(os.environ)
+    return {"ok": True, "enabled": bool(image_gen_enabled() and _image_gen_key()), **cat}
+
+
+def _image_gen_size(w: int, h: int) -> str:
+    if not w or not h or w <= 0 or h <= 0:
+        return "1024x1024"
+    r = w / h
+    bw, bh = min(_IMAGE_SIZES, key=lambda s: abs((s[0] / s[1]) - r))
+    return f"{bw}x{bh}"
+
+
+def _image_headers(key: str) -> dict:
+    """X-Failover-Enabled 让网关在节点抖动时自动换节点（实测能明显减少偶发 502）"""
+    return {"Authorization": f"Bearer {key}", "X-Failover-Enabled": "true"}
+
+
+async def _post_with_retry(client, url, *, json=None, data=None, files=None, headers=None, retries=2):
+    """生图网关偶发 502/503 抖动（实测重试即成功），这里统一做有限退避重试。"""
+    import asyncio
+    r = None
+    for i in range(retries + 1):
+        r = await client.post(url, json=json, data=data, files=files, headers=headers)
+        if r.status_code < 500:
+            return r
+        if i < retries:
+            await asyncio.sleep(1.5 * (i + 1))
+    return r
+
+
+def _image_result(d: dict) -> tuple:
+    """从 OpenAI 兼容响应取出图片，兼容两种形态：
+    · b64_json —— Gitee AI 实际返回（GLM-Image / Qwen-Image-Edit 实测都是 PNG）
+    · url      —— 部分平台返回外链（立刻下载转 base64，避免外链过期后素材失效）
+    返回 (b64, mime)。
+    """
+    items = (d or {}).get("data") or []
+    if not items:
+        raise HTTPException(status_code=502, detail="生图服务未返回图片（可能触发了内容审核）")
+    it = items[0] or {}
+    mime = (it.get("type") or "").strip()
+    if not mime.startswith("image/"):
+        mime = "image/png"
+    if it.get("b64_json"):
+        return it["b64_json"], mime
+    url = it.get("url")
+    if url:
+        import httpx
+        with httpx.Client(timeout=120) as c:
+            img = c.get(url)
+        if img.status_code != 200:
+            raise HTTPException(status_code=502, detail=f"生图结果下载失败（{img.status_code}）")
+        rmime = (img.headers.get("content-type") or "").split(";")[0].strip()
+        if rmime.startswith("image/"):
+            mime = rmime
+        return base64.b64encode(img.content).decode(), mime
+    raise HTTPException(status_code=502, detail="生图服务未返回图片数据")
+
+
+@app.post("/api/image/gen")
+async def image_gen(req: dict):
+    """AI 文生图（PPT 主视觉配图）。未开启/未配密钥时 501，前端自动回退程序化几何装饰。
+    默认模型：Gitee AI 模力方舟 GLM-Image。"""
+    if not image_gen_enabled():
+        raise HTTPException(status_code=501, detail="生图未开启：在 server/.env 设 IMAGE_GEN=1 后重启后端（未开启时无图页用程序化几何装饰，观感不受影响）")
+    prompt = str((req or {}).get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt 不能为空")
+    key = _image_gen_key()
+    if not key:
+        raise HTTPException(status_code=501, detail="未配置生图密钥：请在 server/.env 设 GITEE_API_KEY（或 IMAGE_GEN_API_KEY）")
+    base = _image_gen_base()
+    # 模型可由前端指定（画布工具箱的「模型选择器」），但必须在白名单里 ——
+    # 白名单真源 `image_models.py`（同一份也供 /api/image/models 用，选择器列的就是后端认的）。
+    model, model_err = image_models.resolve_model("t2i", (req or {}).get("model"), os.environ)
+    if model_err:
+        raise HTTPException(status_code=400, detail=model_err)
+    try:
+        w = int((req or {}).get("width") or 0)
+        h = int((req or {}).get("height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    size = _image_gen_size(w, h)
+    want_transparent = bool((req or {}).get("transparent"))
+    try:
+        import httpx
+        timeout = float(os.getenv("IMAGE_GEN_TIMEOUT") or 180)
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await _post_with_retry(
+                client,
+                f"{base}/images/generations",
+                headers=_image_headers(key),
+                json={"model": model, "prompt": prompt[:1000], "size": size, "n": 1,
+                      "response_format": "b64_json"},
+            )
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"生图服务返回 {r.status_code}：{r.text[:200]}")
+            b64, mime = _image_result(r.json())
+        # 抠图转透明：Gitee 的模型直出的是实心背景（提示词要「透明底」只会得到白底），
+        # 这里用 U2-NetP 语义分割算 alpha，转成真·透明 PNG（失败则原样返回，不阻断）
+        did_matte = False
+        b64_raw = None
+        if want_transparent and _matting_available():
+            from matting import remove_background
+            # 留一份抠图前的实心底原图：视觉质检看透明底会把背景当成「纯黑/空洞」误判，
+            # 所以质检统一用未抠图版本（前端优先取 b64_raw）。
+            b64_raw = b64
+            b64 = base64.b64encode(remove_background(base64.b64decode(b64))).decode()
+            mime = "image/png"
+            did_matte = True
+        out = {"ok": True, "b64": b64, "mime": mime, "model": model, "size": size,
+               "transparent": did_matte}
+        if b64_raw:
+            out["b64_raw"] = b64_raw
+        return out
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 —— 生图失败不应影响主流程，交给前端降级
+        raise HTTPException(status_code=502, detail=f"生图失败：{e}")
+
+
+@app.post("/api/image/search")
+async def image_search(req: dict):
+    """网图搜索（维基共享资源）—— 缺图页的**免费**一档，排在生图之前。
+
+    返回 `{ok, hits:[{title, author, license, pageUrl, w, h, b64, mime}]}`。
+    `b64` 为空说明该条只有元数据（下载失败或超出前 N 张），前端跳过它。
+
+    纯逻辑在 `image_search.py`（含限速/缓存/字面相关过滤的原因说明）。这里是薄封装：
+    搜不到就返回空数组，**绝不 501/500** —— 搜图是降级链上的一档，失败就该安静地让给下一档。
+    """
+    from image_search import search_enabled, search_images
+    if not search_enabled():
+        return {"ok": False, "hits": [], "message": "网图搜索已关闭（IMAGE_SEARCH=0）"}
+    q = str((req or {}).get("q") or "").strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="q 不能为空")
+    try:
+        want = int((req or {}).get("want") or 6)
+    except (TypeError, ValueError):
+        want = 6
+    try:
+        thumb_w = int((req or {}).get("thumbWidth") or 900)
+    except (TypeError, ValueError):
+        thumb_w = 900
+    try:
+        hits = search_images(q[:60], want=max(2, min(want, 8)), thumb_w=thumb_w)
+        return {"ok": True, "q": q, "hits": hits, "source": "image.so.com"}
+    except Exception as e:  # noqa: BLE001 —— 网络/限流都不该让整卷生成失败
+        return {"ok": False, "hits": [], "message": f"网图搜索失败：{type(e).__name__}: {e}"}
+
+
+@app.post("/api/image/pick")
+def image_pick(req: dict):
+    """配图两段式：召回 → 视觉结构化打分 → 硬规则一票否决 → top-k（带分数与理由）。
+
+    **注意是普通 `def` 不是 `async def`**：内部要串行下载 + 并发调视觉模型（3~15s），
+    写成 async 会阻塞整个事件循环，把并发的生成请求一起卡住。FastAPI 对 `def` 会丢线程池。
+
+    返回 `{ok, pick, picks, rejected, scored, candidates}`：
+      · `scored:false` = 视觉这一档没跑起来（无 key/超时/全失败），已按元数据降级排序，
+        **pick 照样有值** —— 打分挂了不许让整页没图；
+      · `rejected` 是逐条的淘汰理由，给人工复核用（不是黑盒）。
+    判定逻辑与阈值全在 `image_pick.py`（含"模型只回证据、代码做决定"的原因）。
+    """
+    from image_pick import pick_images
+    body = req or {}
+    q = str(body.get("q") or "").strip()
+    if not q:
+        raise HTTPException(status_code=400, detail="q 不能为空")
+    try:
+        want = int(body.get("want") or 8)
+    except (TypeError, ValueError):
+        want = 8
+    try:
+        limit = int(body.get("limit") or 1)
+    except (TypeError, ValueError):
+        limit = 1
+    brief = body.get("brief") if isinstance(body.get("brief"), dict) else {}
+    exclude = body.get("exclude") if isinstance(body.get("exclude"), list) else []
+    return pick_images(q, want=max(6, min(want, 14)), brief=brief,
+                       exclude=exclude, limit=max(1, min(limit, 4)))
+
+
+# ---------- 本地素材目录（老师自己找好的图）----------
+@app.post("/api/assets/scan")
+async def assets_scan(req: dict):
+    """列本地素材目录里的图片（只回文件名与体积，不回图片数据）。
+
+    存在的理由：网图检索解决不了专业素材 —— 实测「盘长结」在维基百科零命中，
+    「阵列」返回双麦回音消除模块。老师自己放好的 `中国结冬奥闭幕式.png` 才是对的图。
+    纯逻辑（含路径/扩展名/体积极限的安全边界）在 `assets_local.py`。
+    """
+    from assets_local import scan_dir
+    return scan_dir(str((req or {}).get("dir") or ""))
+
+
+@app.post("/api/assets/file")
+async def assets_file(req: dict):
+    """读本地素材目录里的单张图 → dataURL。`name` 只允许纯文件名（防 `../` 穿越）。"""
+    from assets_local import read_file
+    return read_file(str((req or {}).get("dir") or ""), str((req or {}).get("name") or ""))
+
+
+@app.post("/api/assets/tags")
+async def assets_tags(req: dict):
+    """读本地素材的**视觉标签缓存**（秒回；不打标）。
+
+    标签由 `assets_local.tag_dir` 产出并存 `server/.assets_tags.json`：画面里真实存在的
+    具体名词（`中国结.png` → 盘长结/如意结/同心结；`秦陵兵马俑 (3).jpg` → 兵马俑/陶俑/发髻）。
+    存在的理由 —— 老板原话「有些命名大体，但画面没错」：靠文件名匹配会漏掉这类图。
+    """
+    from assets_local import tags_of
+    return tags_of(str((req or {}).get("dir") or ""))
+
+
+@app.post("/api/assets/bin_tags")
+def assets_bin_tags(req: dict):
+    """给**素材箱图片**打视觉标签（用户没把文件名写成内容时用）。
+
+    与 `/api/assets/tags` 的分工：那个只读本地目录的缓存，这个接收前端传来的 dataURL、现打现回。
+    缓存同一份 `.assets_tags.json`，key 用**图片内容 sha1** —— 素材箱的图没有 mtime。
+
+    存在的理由：素材箱收的是 `IMG_2381.jpg`、`微信图片_2026….jpg`，文件名与页面文字对不上，
+    配图只能按顺序瞎发；看一眼画面就知道是「弹簧测力计」，才配得对页。
+    ⚠️ 会**真的调视觉模型**（计费）：调用方只该送「名字对不上任何一页」的图，别全量送。
+    用 `def`（非 `async def`）—— 同步网络调用交给 FastAPI 线程池，别卡住事件循环。
+    """
+    from assets_local import tag_items
+    return tag_items((req or {}).get("images") or [])
+
+
+# ---------- AI 视频生成（模力方舟 Gitee AI · Wan3.0-video 异步任务）----------
+# 纯逻辑 + 异步提交/轮询见 server/video_vidu.py；密钥只在服务端持有。
+# 这是界面「文生/图生视频」独立模块的后端端点（与对话框的程序化/3D 动画任务无关）。
+# 契约已真机校准（见 video_vidu.py 顶部）：端点 /v1/async/videos/generations、分辨率走 size 字段、
+# 时长 5–30s、轮询 urls.get。
+from video_vidu import (  # noqa: E402
+    video_gen_enabled,
+    video_test_mode,
+    run_vidu_generation,
+    VideoGenError,
+    parse_str_list,
+)
+
+# 比例 / 秒数白名单（与前端面板选项一致）
+_VALID_RATIOS = {"16:9", "9:16", "1:1", "3:4", "4:3"}
+# 视频时长档（秒）——与前端 VideoGenDialog.DURATIONS / sbClip.ts 保持一致（UI 白名单，非 Wan 上限）
+_VALID_DURATIONS = {5, 10}
+
+
+@app.post("/api/video/generate")
+async def video_generate(req: dict):
+    """AI 视频生成（模力方舟 Gitee AI · Wan3.0-video 异步任务，界面视频模块后端）。
+
+    两种用法：
+      · 文生视频：只传 prompt（+ ratio/duration/resolution）。
+      · 参考生视频：额外传 first_frame（首帧，1 张=图生视频）、
+        last_frame（尾帧，与首帧成对=首尾帧生视频）、ref_images（≤9，3+ 张=参考生视频）。
+        Wan3.0-video 不支持 H3 的「基础视频 / 参考视频」概念 → base_video / ref_videos 被忽略并提示。
+
+    后端提交任务并阻塞轮询至成片，返回 video_url（云端临时链接）。
+    测试模式（VIDEO_GEN_TEST=1）：每片时长封顶 VIDEO_GEN_TEST_MAX（默认 2 秒）、分辨率 480p，省预算。
+    """
+    if not video_gen_enabled():
+        raise HTTPException(
+            status_code=501,
+            detail="视频生成未配置：在 server/.env 设 VIDEO_GEN_API_KEY（=模力方舟 Gitee AI 令牌）后重启后端",
+        )
+    prompt = str((req or {}).get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt 不能为空")
+    ratio = str((req or {}).get("ratio") or "16:9")
+    if ratio not in {"16:9", "9:16", "1:1", "3:4", "4:3"}:
+        ratio = "16:9"
+    try:
+        duration = int((req or {}).get("duration") or 5)
+    except (TypeError, ValueError):
+        duration = 5
+    resolution = str((req or {}).get("resolution") or "").strip()
+    first_frame = str((req or {}).get("first_frame") or "").strip()
+    last_frame = str((req or {}).get("last_frame") or "").strip()
+    ref_images = parse_str_list((req or {}).get("ref_images"))[:9]
+    # Wan 不支持 H3 的「基础视频 / 参考视频」概念 → 忽略并如实告知前端
+    ignored = []
+    if str((req or {}).get("base_video") or "").strip():
+        ignored.append("base_video(基础视频)")
+    if parse_str_list((req or {}).get("ref_videos")):
+        ignored.append("ref_videos(参考视频)")
+    audio = bool((req or {}).get("audio", True))
+    try:
+        timeout = float(os.getenv("VIDEO_GEN_TIMEOUT") or 600)
+        result = await run_vidu_generation(
+            prompt=prompt,
+            ratio=ratio,
+            duration=duration,
+            resolution=resolution,
+            first_frame=first_frame,
+            last_frame=last_frame,
+            ref_images=ref_images,
+            audio=audio,
+            timeout=timeout,
+        )
+    except VideoGenError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except Exception as e:  # noqa: BLE001 —— 生成失败交给前端降级
+        raise HTTPException(status_code=502, detail=f"视频生成失败：{e}")
+    result["ignored_params"] = ignored
+    return result
+
+
+# ---------- 生图提示词改写（从源头消除「标题被画进画面」）----------
+
+class ImagePromptRequest(BaseModel):
+    title: str = ""   # 页标题 / 知识点（会被文生图模型画成文字，必须换掉）
+    hint: str = ""    # 补充画面要求（可选）
+    color: str = ""   # 主题色（可选）
+
+
+_IMAGE_PROMPT_SYS = """你是 PPT 配图提示词工程师。用户给你一个页面标题或知识点，
+你要把它翻译成一段【具体物品与场景的画面描述】，交给文生图模型。
+
+铁律（极其重要）：
+1. 输出中绝对不能出现原标题、知识点名称、任何抽象名词短语 ——
+   文生图模型会把它们当标题文字画进画面。必须替换成能代表它的【具体物件、动作、场景】。
+   例：「热量的传递方式」→ 一口冒着热气的锅、锅底跳动的火焰、向上升腾的热浪曲线
+   例：「分数的加减法」→ 几块被切开的圆形蛋糕、彩色等分色块、引导视线的小箭头
+   例：「光合作用」→ 阳光穿过叶片、绿色叶脉特写、上升的细小气泡
+2. 绝对不要输出 hex 色值（如 #1f2937）或任何字母数字代号 ——
+   实测模型会把这类短 token 原样画成画面上的文字。颜色只用中文颜色词描述（暖橙、深蓝灰、米白…）。
+3. 画面里不要有任何文字、汉字、字母、数字、标题、水印、logo、坐标轴标签。
+4. 只输出一段 60~120 字的中文画面描述。不要解释、不要引号、不要分点、不要标题。
+5. 描述里要包含：主体物件、构图与留白、画风（极简扁平插画）、背景（干净、少量纯色渐变、无杂物）。
+6. 主体必须完整落在画面内，四周留白，不要被画面边缘裁切。"""
+
+
+def _fallback_image_prompt(hint: str = "") -> str:
+    """LLM 改写不可用时的兜底：不含任何主题短语的干净场景描述（相关性会弱一些，但保证无文字）"""
+    base = ("极简扁平插画，用具体的物品与日常场景表达本页要点，主体居中、四周留白充足，"
+            "背景为干净的浅色微渐变，画面中不得出现任何文字、字母、数字、标题或水印。")
+    return f"{base} {hint}".strip() if hint else base
+
+
+@app.post("/api/image/prompt")
+def image_prompt(req: ImagePromptRequest):
+    """把页标题改写成「纯场景描述」生图提示词。
+
+    根因（2026-09-14 实测 A–G 共 7 组）：GLM-Image 只要在提示词里看到短的主题短语，
+    就会把它渲染成画面的标题文字，且负面提示词 / 语序调整都压不住。
+    唯一有效的办法是让提示词里【根本不出现】那个短语 —— 这里先用轻量 LLM 把它
+    翻译成具体物件场景（如「热量传递」→ 冒热气的锅 + 火焰 + 热浪）。
+    """
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title 不能为空")
+    if (os.getenv("IMAGE_PROMPT_REWRITE") or "1").strip().lower() in ("0", "false", "no", "off"):
+        return {"ok": True, "prompt": _fallback_image_prompt(req.hint), "source": "disabled"}
+    msg = f"页面标题：{title}"
+    if req.hint:
+        msg += f"\n补充画面要求：{req.hint}"
+    if req.color:
+        msg += f"\n主题色（{req.color}）：请只把它翻成中文颜色词，绝对不要把色值写进画面描述"
+    try:
+        # 跨档容错（2026-09-17）：轻量档欠费时自动切备选档，rather than 直接退回模板
+        from agent import invoke_text_role
+        text = invoke_text_role("light", system=_IMAGE_PROMPT_SYS, human=msg,
+                                max_retries=0).strip().strip('"“”\'').strip()
+        if text:
+            return {"ok": True, "prompt": text, "source": "llm"}
+    except Exception as e:  # noqa: BLE001 —— 改写失败退回兜底模板，不阻断生图
+        return {"ok": True, "prompt": _fallback_image_prompt(req.hint), "source": "fallback",
+                "error": f"{type(e).__name__}: {e}"[:200]}
+    return {"ok": True, "prompt": _fallback_image_prompt(req.hint), "source": "fallback"}
+
+
+class ImageEditRequest(BaseModel):
+    image: str          # 待编辑图：dataURL / 裸 base64 / http(s) 链接
+    prompt: str         # 修改指令，如「把背景换成星空」
+    size: str = ""      # 可选，留空用服务默认
+    model: str = ""     # 可选，必须命中 image_models 的 i2i 白名单；留空用默认
+
+
+def _decode_image_field(value: str) -> tuple:
+    """把 dataURL / 裸 base64 / http(s) 链接统一解成 (bytes, mime)"""
+    v = (value or "").strip()
+    if not v:
+        raise HTTPException(status_code=400, detail="image 不能为空")
+    if v.startswith("data:"):
+        head, _, payload = v.partition(",")
+        mime = (head[5:].split(";")[0] or "image/png").strip()
+        try:
+            return base64.b64decode(payload), mime
+        except Exception:
+            raise HTTPException(status_code=400, detail="image dataURL 解析失败")
+    if v.startswith("http://") or v.startswith("https://"):
+        import httpx
+        try:
+            with httpx.Client(timeout=120) as c:
+                r = c.get(v)
+            if r.status_code != 200:
+                raise HTTPException(status_code=400, detail=f"图片下载失败（{r.status_code}）")
+            mime = (r.headers.get("content-type") or "").split(";")[0].strip() or "image/png"
+            return r.content, mime
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=f"图片下载失败：{e}")
+    try:
+        return base64.b64decode(v), "image/png"
+    except Exception:
+        raise HTTPException(status_code=400, detail="image 既不是 dataURL，也不是合法 base64/链接")
+
+
+@app.post("/api/image/edit")
+async def image_edit(req: ImageEditRequest):
+    """AI 图生图（按文字指令修改已有图片）。默认模型：Gitee AI 模力方舟 Qwen-Image-Edit。
+    实测该模型偏慢（单张可达 80s+），所以超时预算默认 300s。"""
+    if not image_gen_enabled():
+        raise HTTPException(status_code=501, detail="图生图未开启：在 server/.env 设 IMAGE_GEN=1 后重启后端")
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt 不能为空")
+    key = _image_gen_key()
+    if not key:
+        raise HTTPException(status_code=501, detail="未配置生图密钥：请在 server/.env 设 GITEE_API_KEY（或 IMAGE_GEN_API_KEY）")
+    base = (os.getenv("IMAGE_EDIT_BASE_URL") or _image_gen_base()).rstrip("/")
+    # 与文生图同一套白名单机制（选择器对 i2i 也生效）
+    model, model_err = image_models.resolve_model("i2i", req.model, os.environ)
+    if model_err:
+        raise HTTPException(status_code=400, detail=model_err)
+    raw, mime = _decode_image_field(req.image)
+    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime, "png")
+    try:
+        import httpx
+        timeout = float(os.getenv("IMAGE_EDIT_TIMEOUT") or 300)
+        form = {"model": model, "prompt": prompt[:1000], "response_format": "b64_json"}
+        if req.size:
+            form["size"] = req.size
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await _post_with_retry(
+                client,
+                f"{base}/images/edits",
+                headers=_image_headers(key),
+                data=form,
+                files={"image": (f"input.{ext}", raw, mime)},
+            )
+            if r.status_code != 200:
+                raise HTTPException(status_code=502, detail=f"图生图服务返回 {r.status_code}：{r.text[:200]}")
+            b64, out_mime = _image_result(r.json())
+        return {"ok": True, "b64": b64, "mime": out_mime, "model": model}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"图生图失败：{e}")
+
+
+# ============== 数字人配音 /api/tts（双引擎：在线 edge-tts + 本地离线 Kokoro） ==============
+#
+# 为什么要两个引擎：
+#   edge-tts 中文音质是基准，但它走微软 Edge「大声朗读」的**私有在线端点**。2026-10 该端点
+#   从 v1 迁到 v2（换令牌），旧版客户端全局 403 且按地区灰度 —— 即「上游一改协议，配音功能
+#   整条塌」。修复（edge-tts>=7.3.0）只补了这次塌方，**依赖私有端点这件事本身没变**。
+#   Kokoro 是 Apache-2.0 的本地模型，其中 6 个普通话音色与 edge 同名同源（同一批说话人），
+#   可以在不联网时兜底 —— 前端契约一个字都不用改。
+#
+# 引擎选择（环境变量 TTS_ENGINE，默认 auto）：
+#   auto   —— 先用 edge（实测中文更准），失败自动退到 Kokoro（仅 Kokoro 支持的音色）
+#   edge   —— 只用在线（与升级前行为逐字一致）
+#   kokoro —— 只用离线；音色不在离线表里直接报错，不偷偷换成别的引擎
+# 无论走哪条，响应都带 X-TTS-Engine 头说明**实际**用了哪个引擎（切换不静默）。
+#
+# 实测读数（whisper 回听比对，见 tmp/_tts_quality_cmp3.py）：
+#   「离线语音合成」这类词 edge CER 0.000 / Kokoro 0.179；带数字日期的句子 edge 0.000 /
+#   Kokoro(带规则) 0.067。结论：edge 仍是音质基准，Kokoro 定位是**离线兜底**而非默认。
+#   ⚠️ Kokoro 必须传 rule_fsts（模型包里的 date-zh/number-zh/phone-zh.fst），
+#      漏传日期会读成「帝英日」（CER 0.267 → 带规则 0.067，已实测）。
+
+
+def _tts_preferred_engine() -> str:
+    v = (os.environ.get("TTS_ENGINE") or "auto").strip().lower()
+    return v if v in ("auto", "edge", "kokoro") else "auto"
+
+
+def _tts_wav_to_mp3(wav: bytes) -> bytes | None:
+    """WAV → MP3（复用 _ffmpeg_tool 的单一实现）。转码失败返回 None，由调用方退回 WAV。"""
+    import subprocess
+    ffmpeg = _ffmpeg_tool("ffmpeg")
+    if not ffmpeg:
+        return None
+    with tempfile.TemporaryDirectory(prefix="wancai_tts_") as tmp:
+        src, dst = Path(tmp) / "in.wav", Path(tmp) / "out.mp3"
+        src.write_bytes(wav)
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(src),
+             "-codec:a", "libmp3lame", "-b:a", "96k", "-ar", "24000", str(dst)],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not dst.exists():
+            print(f"[tts] ffmpeg 转 MP3 失败：{proc.stderr.decode('utf-8', 'replace')[:200]}")
+            return None
+        return dst.read_bytes()
+
+
+async def _tts_via_edge(text: str, voice: str, rate: int) -> tuple[bytes, str]:
+    """在线链路（edge-tts 微软神经语音）。返回 (音频字节, mime)。"""
+    try:
+        import edge_tts
+    except ImportError:
+        raise HTTPException(status_code=503, detail='后端未安装 edge-tts：pip install "edge-tts>=7.3.0"')
+    with tempfile.TemporaryDirectory(prefix="wancai_tts_") as tmp:
+        out_path = Path(tmp) / "out.mp3"
+        try:
+            communicate = edge_tts.Communicate(text, voice, rate=f"{rate:+d}%")
+            await communicate.save(str(out_path))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"在线语音合成失败（需联网）: {e}")
+        data = out_path.read_bytes()
+    if not data:
+        raise HTTPException(status_code=502, detail="语音合成结果为空")
+    return data, "audio/mpeg"
+
+
+async def _tts_via_kokoro(text: str, voice: str, rate: int) -> tuple[bytes, str]:
+    """离线链路（Kokoro 本地模型）。返回 (音频字节, mime)。"""
+    if not tts_kokoro.can_speak(voice):
+        raise HTTPException(
+            status_code=400,
+            detail=f"离线语音引擎没有这个音色（离线仅支持 {len(tts_kokoro.VOICE_MAP)} 个普通话说话人）。"
+                   f"请改用在线音色，或把 TTS_ENGINE 设回 auto/edge。",
+        )
+    import asyncio
+    try:
+        # ⚠️ 引擎是阻塞式 C++ 调用（首句含加载 4~10s），必须放线程池，
+        #    否则会卡死整个后端事件循环（连 /api/health 都不响应）。
+        wav = await asyncio.to_thread(tts_kokoro.synthesize_wav, text, voice, rate)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=f"离线语音引擎不可用：{e}")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"离线语音合成失败：{e}")
+    mp3 = _tts_wav_to_mp3(wav)
+    if mp3:
+        return mp3, "audio/mpeg"
+    return wav, "audio/wav"   # 无 ffmpeg 时退回 WAV，并如实声明格式（不假装是 mp3）
+
+
+@app.post("/api/tts")
+async def tts_synthesize(req: TtsRequest):
+    """数字人语音合成：文本 + 音色 → 音频流。
+
+    默认返回 audio/mpeg；实际使用的引擎见响应头 X-TTS-Engine（发生兜底时另有 X-TTS-Fallback: 1）。
+    入参 engine 可显式指定本次用哪个引擎（"edge"/"kokoro"），不填即沿用服务端 TTS_ENGINE。
+    """
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="文本为空")
+    if len(text) > 3000:
+        raise HTTPException(status_code=400, detail="文本过长（>3000 字），请分段生成")
+    if not _VOICE_RE.match(req.voice):
+        raise HTTPException(status_code=400, detail="非法音色名")
+    rate = max(-50, min(50, req.rate))
+
+    want = (req.engine or "").strip().lower()
+    if want not in ("", "auto", "edge", "kokoro"):
+        raise HTTPException(status_code=400, detail="非法引擎名（可选 auto/edge/kokoro）")
+    # auto / 不填 = 交给服务端策略（可能是 auto 也可能是被运维钉住的 edge/kokoro，不越权覆盖）
+    prefer = want if want in ("edge", "kokoro") else _tts_preferred_engine()
+    fallback = False
+    if prefer == "kokoro":
+        engine = "kokoro"
+        data, mime = await _tts_via_kokoro(text, req.voice, rate)
+    elif prefer == "edge":
+        engine = "edge"
+        data, mime = await _tts_via_edge(text, req.voice, rate)
+    else:  # auto：先在线（音质基准），失败退离线
+        try:
+            data, mime = await _tts_via_edge(text, req.voice, rate)
+            engine = "edge"
+        except HTTPException as e_online:
+            if not tts_kokoro.can_speak(req.voice):
+                # 该音色离线也没有对应说话人 → 原样把在线失败原因抛给用户，不假装成功
+                raise
+            print(f"[tts] 在线引擎失败，退回离线引擎（{req.voice}）：{e_online.detail}")
+            try:
+                data, mime = await _tts_via_kokoro(text, req.voice, rate)
+            except HTTPException as e_offline:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"在线与离线引擎都失败。在线：{e_online.detail}；离线：{e_offline.detail}",
+                )
+            engine, fallback = "kokoro", True
+
+    headers = {"X-TTS-Engine": engine}
+    if fallback:
+        headers["X-TTS-Fallback"] = "1"
+    return Response(content=data, media_type=mime, headers=headers)
+
+
+@app.get("/api/tts/engines")
+async def tts_engines():
+    """语音合成引擎能力查询（前端可据此标注哪些音色支持离线）。"""
+    kokoro_ok, kokoro_why = tts_kokoro.available()
+    try:
+        import edge_tts  # noqa: F401
+        edge_ok, edge_why = True, ""
+    except ImportError:
+        edge_ok, edge_why = False, '未安装 edge-tts：pip install "edge-tts>=7.3.0"'
+    return {
+        "preferred": _tts_preferred_engine(),
+        "edge": {"available": edge_ok, "reason": edge_why, "online": True, "voices": "all",
+                 "note": "微软神经语音（在线），全部音色可用"},
+        "kokoro": {"available": kokoro_ok, "reason": kokoro_why, "online": False,
+                   "voices": sorted(tts_kokoro.VOICE_MAP), "sample_rate": 24000,
+                   "note": "本地离线引擎，仅标准普通话；方言/粤语/台湾腔/多语言音色无对应说话人"},
+        # 后台拉取进度：没有它就只能靠「available 还是 false」猜——分不清「正在下」和「早就失败」
+        "pull": {
+            "state": _TTS_PULL.get("state"),
+            "detail": _TTS_PULL.get("detail"),
+            "age_s": (round(time.time() - float(_TTS_PULL["at"]), 1)
+                      if _TTS_PULL.get("at") else None),
+        },
+    }
+
+
+# 离线语音模型后台拉取的状态（供 /api/tts/engines 暴露，可观测优先于猜测）
+_TTS_PULL: dict[str, object] = {"state": "idle", "detail": "", "at": 0.0}
+
+
+def _tts_pull_log(msg: str) -> None:
+    _TTS_PULL["detail"] = str(msg)
+    _TTS_PULL["at"] = time.time()
+    print(f"[tts-model] {msg}", flush=True)
+
+
+def _tts_autopull_model() -> None:
+    """后端启动时在**后台线程**把离线语音模型拉下来（默认开，`TTS_MODEL_AUTOPULL=0` 可关）。
+
+    ⚠️ 为什么不放在发布的安装步骤里拉：发布环境的**单条命令有 300s 上限**，而
+    「334MB 下载 + bz2 解包」实测会超时 —— 超时不只是模型没装上，而是让**整次发布失败**。
+    放进进程内的常驻线程就没有这个上限：拉取期间后端照常工作（走在线引擎），
+    拉完 /api/tts 就自动具备离线兜底，且模型就绪后每次重启都秒过（ensure 幂等）。
+
+    默认开而不是靠 `.env` 开关：云端发布包里的 `.env` 是否会被上传不受我们控制，
+    靠它做开关等于「功能能不能用取决于一个不确定因素」——实测就吃过这个亏。
+    """
+    if (os.environ.get("TTS_MODEL_AUTOPULL") or "").strip().lower() in ("0", "false", "no", "off"):
+        _TTS_PULL.update(state="disabled", detail="已用 TTS_MODEL_AUTOPULL=0 关闭后台拉取",
+                         at=time.time())
+        ok, why = tts_kokoro.available()
+        if not ok:
+            print(f"[tts] 离线语音引擎未就绪（且后台拉取被关闭）：{why}")
+        return
+    ok, why = tts_kokoro.available()
+    if ok:
+        _TTS_PULL.update(state="ready", detail="模型已在位", at=time.time())
+        return
+
+    _TTS_PULL.update(state="pulling", detail="启动后台拉取…", at=time.time())
+
+    def _pull() -> None:
+        try:
+            import fetch_tts_model
+            fetch_tts_model.ensure("fp32", purge=True, log=_tts_pull_log)
+            _TTS_PULL.update(state="ready", detail="离线语音模型就绪", at=time.time())
+            print("[tts-model] 离线语音模型就绪，/api/tts 已具备离线兜底", flush=True)
+        except Exception as e:  # noqa: BLE001 —— 后台线程抛异常会静默丢失，这里必须自己接住
+            _TTS_PULL.update(state="failed", detail=f"{type(e).__name__}: {e}", at=time.time())
+            print(f"[tts-model][warn] 后台拉取离线语音模型失败：{type(e).__name__}: {e}", flush=True)
+
+    threading.Thread(target=_pull, name="tts-model-pull", daemon=True).start()
+
+
+_tts_autopull_model()
+
+
+# ============== PPT 导入（python-pptx + lxml） ==============
+
+# 导入过程中把图片/视频从 dataUrl 落成临时文件，返回轻量 URL，避免超大 PPT 一次性内联
+# 上百 MB base64 导致前端 `resp.json()` 解析 + 内存暴涨而崩溃。前端导入时会分批把 URL
+# 拉回并转成 dataUrl 持久化到工程（IndexedDB），本缓存仅是导入期间的临时中转。
+_PPT_MEDIA_DIR = Path(__file__).parent / "_ppt_media"
+_PPT_MEDIA_DIR.mkdir(exist_ok=True)
+# fileId -> {path, mime}
+_PPT_MEDIA_INDEX: dict[str, dict] = {}
+
+
+@app.post("/api/ppt/import")
+async def import_ppt(file: UploadFile = File(...)):
+    """上传 .pptx 文件，解析为维度工程 JSON。
+
+    返回: {"scenes": [...], "media": [...], "report": {...}}
+
+    仅依赖 python-pptx + lxml，不依赖 OfficeCLI（OfficeCLI 只用于导出写入）。
+
+    媒体（图片/视频）：不再以内联 dataUrl 下发，而是落成临时文件并返回 /api/ppt/media/{id}
+    的轻量 URL（media.dataUrl 字段被移除，新增 url/kind/mime）。前端拿到后异步分批拉回转换，
+    显著降低超大 PPT（上百页/上百张图）的单次内存峰值与响应体积。
+    """
+    # 验证文件类型
+    if not (file.filename or "").lower().endswith(".pptx"):
+        raise HTTPException(status_code=400, detail="请上传 .pptx 文件")
+
+    contents = await file.read()
+    # 前置 zip 校验：扩展名可以伪造、文件也可能损坏/截断。凡一眼可判的坏文件，
+    # 不必等走到 python-pptx 解析才炸（原路径是解析期抛 PackageNotFoundError →
+    # 500 + 英文原文，对上传者不友好）。这里挡在入口，返回 400 + 可读中文。
+    # ZIP 本地文件头恒为 PK\x03\x04（.pptx 本质是 zip 包）。
+    if len(contents) < 4 or contents[:4] != b"PK\x03\x04":
+        raise HTTPException(
+            status_code=400,
+            detail="文件不是有效的 PPTX（可能已损坏或格式不符），请重新导出后再试",
+        )
+    with tempfile.TemporaryDirectory(prefix="wancai_ppt_in_") as tmp:
+        in_path = Path(tmp) / "input.pptx"
+        in_path.write_bytes(contents)
+        try:
+            result = import_pptx_to_scenes(str(in_path))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"PPT 导入失败: {e}")
+
+    # 媒体 dataUrl → 临时文件 URL（本地中转，前端再异步转回 dataUrl 落库）
+    for item in result.get("media", []):
+        data_url = item.get("dataUrl")
+        if not data_url or not data_url.startswith("data:"):
+            continue
+        header, sep, b64 = data_url.partition(",")
+        if not sep:
+            continue
+        mime = header[5:].split(";")[0] or "image/png"  # 形如 data:image/png / data:video/mp4
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            continue
+        if not raw:
+            continue
+        file_id = item["id"]
+        ext = mime.split("/")[-1].replace("+xml", "").replace("/", "_")
+        media_path = _PPT_MEDIA_DIR / f"{file_id}.{ext or 'bin'}"
+        media_path.write_bytes(raw)
+        kind = "video" if mime.startswith("video/") else "image"
+        _PPT_MEDIA_INDEX[file_id] = {"path": str(media_path), "mime": mime}
+        item["url"] = f"/api/ppt/media/{file_id}"
+        item["kind"] = kind
+        item["mime"] = mime
+        item.pop("dataUrl", None)
+
+    return result
+
+
+# ============== 开源 PPTAgent（HTML → 原生 pptx） ==============
+# 与 /api/ppt/import 一进一出：这里产出 .pptx（base64 下发），前端直接交给已有的
+# importPptFile() 回灌成可编辑场景，不另造第二条导入链路。
+
+
+class PptAgentPageReq(BaseModel):
+    title: str = ""
+    bullets: list[str] = []
+    layout: str = "auto"  # auto|cover|cards|bullets|summary
+
+
+class PptAgentReq(BaseModel):
+    title: str = "演示文稿"
+    pages: list[PptAgentPageReq] = []
+    accent: str = "#2f5fd0"
+    aspect: str = "16:9"
+    lang: str = "zh"
+
+
+@app.get("/api/ppt/agent/status")
+async def ppt_agent_status():
+    """前端据此决定「用新引擎还是静默回落本地版式」。"""
+    return ppt_agent_ready()
+
+
+@app.get("/api/ppt/skill/status")
+async def ppt_skill_status():
+    """千问 pptx skill（路径引用，不随包分发）是否可用 —— 缺什么就报什么。"""
+    return ppt_skill_status_impl()
+
+
+@app.post("/api/ppt/agent/generate")
+async def ppt_agent_generate(req: PptAgentReq):
+    """大纲 → PPTAgent 原生 pptx（不落盘，base64 返回）。"""
+    pages = [PptAgentPageOutline(title=p.title, bullets=[b for b in p.bullets if b.strip()], layout=p.layout)
+             for p in req.pages if p.title.strip() or any(b.strip() for b in p.bullets)]
+    if not pages:
+        raise HTTPException(status_code=400, detail="pages 不能为空")
+    if len(pages) > 30:
+        raise HTTPException(status_code=400, detail="单次最多 30 页")
+    if req.aspect not in ("16:9", "4:3"):
+        raise HTTPException(status_code=400, detail="aspect 只支持 16:9 / 4:3")
+    accent = req.accent if re.fullmatch(r"#[0-9a-fA-F]{6}", req.accent or "") else "#2f5fd0"
+    try:
+        return ppt_agent_generate_impl(req.title.strip() or "演示文稿", pages,
+                                       accent=accent, aspect=req.aspect, lang=req.lang)
+    except PptAgentError as exc:
+        raise HTTPException(status_code=503, detail=f"PPTAgent 转换不可用：{exc}")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"PPTAgent 生成失败：{type(exc).__name__}: {exc}")
+
+
+# ============== 脚本直出（模型写 python-pptx 构建脚本 → 本机跑 → 回画布）==============
+# 与 /api/ppt/agent/generate 同构（本地产 pptx → base64 → 前端 importPptFile() 回灌），
+# 区别：版式不来自我们写死的模板，而是脚本自己按内容画。执行发生在**用户本机**。
+
+
+class PptScriptRunReq(BaseModel):
+    script: str
+    assets_dir: str | None = None   # 必须是项目目录内的素材目录，会拷进 job 目录当 assets/
+    timeout: float = 120.0          # 秒；上限 600（与 Bash 工具上限一致）
+
+
+@app.post("/api/ppt/script/run")
+async def ppt_script_run(req: PptScriptRunReq):
+    """跑一段构建脚本，回 pptx（base64）+ stdout/stderr。
+
+    脚本失败也返回 200（ok=false），让调用方拿 stderr 去改脚本——
+    这正是「写→跑→修」迭代循环要的东西，不该被 HTTP 错误码截断。
+    """
+    if len(req.script or "") < 10:
+        raise HTTPException(status_code=400, detail="script 不能为空")
+    if len(req.script) > 300_000:
+        raise HTTPException(status_code=400, detail="script 过大（上限 300KB）")
+    timeout = max(5.0, min(float(req.timeout or 120.0), 600.0))
+    return await asyncio.to_thread(run_ppt_script, req.script,
+                                   assets_dir=req.assets_dir, timeout=timeout)
+
+
+@app.get("/api/ppt/media/{file_id}")
+async def get_ppt_media(file_id: str):
+    """取 PPT 导入期间落盘的中间媒体文件（按 URL 拉回 → 前端转 dataUrl）。"""
+    info = _PPT_MEDIA_INDEX.get(file_id)
+    if not info or not Path(info["path"]).exists():
+        raise HTTPException(status_code=404, detail="媒体文件不存在或已过期")
+    return FileResponse(info["path"], media_type=info["mime"], filename=Path(info["path"]).name)
+
+
+# ============== 脚本直出 · 整卷（模型分段写脚本 → 本机跑 → 整卷 pptx）==============
+# 与 /api/ppt/script/run 的区别：那一个跑**给定**的脚本，本组负责「让模型一段一段写」。
+# 为什么作业式（POST 起、GET 轮询）而不是一个长请求：30 页要 7 段、开 thinking 实测
+# 十几分钟到 40 分钟，任何单次 HTTP 请求都不该挂这么久（代理超时 / 浏览器 abort）。
+
+class PptDeckPage(BaseModel):
+    title: str = ""
+    bullets: list[str] = []
+    img: str | None = None       # 素材文件名（必须出现在 assets 里）
+    # 封面专用（精品课：年级/学科版本、主讲人、学校、课程标识）。别的页不用，传了也忽略。
+    # 🔴 不加这几个字段，p_jp_cover 只能写出标题 —— Pydantic 会把未声明的键**静默丢掉**，
+    #    前端传了也白传（不报错，封面上四行信息整块消失）。
+    tag: str = ""                # 「初中数学精品课」；空 = 用「基础教育精品课」
+    grade: str = ""
+    subject: str = ""
+    teacher: str = ""
+    school: str = ""
+
+
+class PptDeckAsset(BaseModel):
+    name: str
+    dataUrl: str
+
+
+class PptScriptDeckReq(BaseModel):
+    title: str = "演示文稿"
+    pages: list[PptDeckPage] = []
+    prompt: str = ""             # 用户在面板对话框里写的这次要求
+    theme: str = ""              # paper / cool / jingpinke；空 = 按 style_hint 自动挑
+    style_hint: str = ""         # 面板上选的风格 / 类型文案（只用来挑色板）
+    assets: list[PptDeckAsset] = []
+    model: str | None = None     # 缺省走 PPT_SCRIPT_MODEL（qwen3.7-plus）
+
+
+_PPT_SCRIPT_JOBS: dict[str, dict] = {}
+_PPT_JOB_DIR = Path(__file__).parent / "_ppt_script_jobs"
+_PPT_JOB_KEEP = 2 * 3600          # 作业目录与结果保留 2 小时（够轮询、又不至于堆盘）
+
+
+def _ppt_job_gc() -> None:
+    now = time.time()
+    for jid, job in list(_PPT_SCRIPT_JOBS.items()):
+        if job["state"] != "running" and now - job["t0"] > _PPT_JOB_KEEP:
+            _PPT_SCRIPT_JOBS.pop(jid, None)
+            try:
+                import shutil
+                shutil.rmtree(_PPT_JOB_DIR / jid, ignore_errors=True)
+            except Exception:  # noqa: BLE001 —— 清理失败不影响本次请求
+                pass
+
+
+def _ppt_job_write_assets(job_dir: Path, assets: list[PptDeckAsset]) -> int:
+    """dataURL → 文件。只接受能在文件名里出现的字符，别让名字变成路径穿越。"""
+    adir = job_dir / "assets"
+    adir.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for a in assets[:60]:
+        name = Path(a.name).name
+        if not name or not re.fullmatch(r"[\w\u4e00-\u9fa5.\- ()（）]+", name):
+            continue
+        header, sep, b64 = (a.dataUrl or "").partition(",")
+        if not sep or "base64" not in header:
+            continue
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:  # noqa: BLE001
+            continue
+        if len(raw) < 64:
+            continue
+        (adir / name).write_bytes(raw)
+        n += 1
+    return n
+
+
+def _ppt_script_deck_worker(job_id: str, req: PptScriptDeckReq) -> None:
+    """后台线程体：写作业状态，任何异常都落成 state=error（不许静默）。"""
+    job = _PPT_SCRIPT_JOBS[job_id]
+    try:
+        from ppt_script_deck import build_deck, pick_theme
+        theme_key = req.theme or pick_theme(req.style_hint, req.prompt)
+        res = build_deck(
+            [p.model_dump() for p in req.pages],
+            title=req.title, prompt=req.prompt, theme_key=theme_key,
+            assets_dir=str(job["assets_dir"]) if job["assets_dir"] else None,
+            on_stage=lambda msg: job.__setitem__("stage", msg),
+            model=req.model,
+        )
+        job["state"] = "done" if res.get("ok") else "error"
+        job["error"] = res.get("error") or ""
+        job["pptx"] = res.get("pptx")
+        job["pages"] = res.get("pages")
+        job["elapsed"] = res.get("elapsed")
+        job["theme"] = theme_key
+        job["logs"] = (res.get("log") or [])[-40:]
+    except Exception as exc:  # noqa: BLE001 —— 后台线程的异常没人接，必须自己落盘
+        import traceback
+        job["state"] = "error"
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["logs"] = traceback.format_exc().splitlines()[-15:]
+
+
+@app.post("/api/ppt/script/deck")
+async def ppt_script_deck_start(req: PptScriptDeckReq):
+    """起一个「整卷脚本直出」作业，立刻返回 job_id。"""
+    if not req.pages:
+        raise HTTPException(status_code=400, detail="pages 不能为空")
+    if len(req.pages) > 60:
+        raise HTTPException(status_code=400, detail="单次最多 60 页")
+    _ppt_job_gc()
+    job_id = f"job{int(time.time() * 1000):x}{os.urandom(2).hex()}"
+    job_dir = _PPT_JOB_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    n_assets = _ppt_job_write_assets(job_dir, req.assets)
+    _PPT_SCRIPT_JOBS[job_id] = {
+        "state": "running", "stage": "排队中…", "t0": time.time(),
+        "assets_dir": str(job_dir / "assets") if n_assets else None,
+        "assets": n_assets, "pptx": None, "error": "", "logs": [],
+    }
+    threading.Thread(target=_ppt_script_deck_worker, args=(job_id, req), daemon=True).start()
+    return {"job_id": job_id, "assets": n_assets}
+
+
+@app.get("/api/ppt/script/deck/{job_id}")
+async def ppt_script_deck_status(job_id: str):
+    """查进度；state=done 时带 pptx（base64）。pptx 只回一次后就不再重复下发之外的字段。"""
+    job = _PPT_SCRIPT_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="作业不存在或已过期")
+    return {
+        "state": job["state"], "stage": job["stage"], "error": job["error"],
+        "pages": job.get("pages"), "elapsed": job.get("elapsed"),
+        "theme": job.get("theme"), "logs": job.get("logs") or [],
+        "pptx": job.get("pptx") if job["state"] == "done" else None,
+    }
+
+
+# ============== AE 工程导入（py-aep 解析 RIFX 二进制） ==============
+
+# 上传缓存目录：每个工程一个子目录（保留 .aep + 素材的相对结构，素材才能被重链接）
+_AEP_CACHE_DIR = Path(__file__).parent / "_aep_cache"
+_AEP_CACHE_DIR.mkdir(exist_ok=True)
+
+# 素材文件大小上限（单个，防止超大视频撑爆磁盘）；.aep 本体上限单独判断
+_AEP_ASSET_MAX = 300 * 1024 * 1024
+_AEP_MAIN_MAX = 500 * 1024 * 1024
+
+
+class AepReimportRequest(BaseModel):
+    cache_id: str
+    comp_index: int = 0
+    bake_expr: bool = False
+
+
+# 素材文件引用（音视频 >2MB 不再 base64 内联，工程 JSON 里只留这个地址）。
+# 🔴 只允许媒体/图片扩展名、只允许缓存目录内 —— 服务监听 0.0.0.0，
+#    挂整个缓存目录（StaticFiles）会把用户上传的 .aep 工程也暴露到局域网。
+_AEP_ASSET_EXTS = {
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg',
+    '.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.mpg', '.mpeg',
+    '.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg', '.aiff',
+}
+
+
+@app.get('/api/aep/asset')
+def aep_asset(path: str = ''):
+    """取 aep 缓存内的素材文件（播放器按 URL 边下边播，FileResponse 自带 Range）。"""
+    root = _AEP_CACHE_DIR.resolve()
+    try:
+        p = (root / path).resolve()
+        p.relative_to(root)          # 路径穿越校验：..\.. 越界一律 403
+    except (ValueError, OSError):
+        raise HTTPException(403, '素材路径越界')
+    if p.suffix.lower() not in _AEP_ASSET_EXTS or not p.is_file():
+        raise HTTPException(404, '素材不存在')
+    return FileResponse(str(p))
+
+
+def _clean_ctl(s: str) -> str:
+    """去掉 NUL 与控制字符。
+    为什么：Windows 文件名不允许 \\x00，`Path.write_bytes` 会抛
+    `ValueError: embedded null character`（不是 OSError），异常逃出 endpoint →
+    Starlette 返回纯文本 500，前端只能显示「服务器返回错误 500」，根因丢失（2026-10-29 实测）。"""
+    return re.sub(r'[\x00-\x1f\x7f]', '', s)
+
+
+def _safe_relpath(rel: str) -> str | None:
+    """校验上传文件的相对路径安全（防路径穿越），返回规整后的相对路径或 None"""
+    import posixpath
+    rel = _clean_ctl(rel)
+    # 浏览器 webkitdirectory 上传的 filename 形如 "文件夹/子目录/文件.aep"
+    norm = posixpath.normpath(rel.replace('\\', '/'))
+    if norm.startswith('..') or norm.startswith('/') or norm in ('.', ''):
+        return None
+    # 去掉开头的顶层目录名（用户选的文件夹本身），保留内部结构
+    parts = norm.split('/')
+    # 若第一段看起来是工程根文件夹（后面还有内容），保留全部；否则也保留
+    return norm
+
+
+async def _save_aep_upload(files: list[UploadFile]) -> tuple[str, Path]:
+    """把上传的 .aep + 素材文件保存到缓存子目录，返回 (cache_id, aep 绝对路径)。
+    用 .aep 文件内容哈希作 cache_id；素材按相对路径落盘。"""
+    import hashlib
+    # 先读主 .aep
+    main_file: UploadFile | None = None
+    for f in files:
+        fn = (f.filename or '')
+        if fn.lower().endswith(('.aep', '.aepx')):
+            main_file = f
+            break
+    if main_file is None:
+        raise HTTPException(status_code=400, detail="未找到 .aep 工程文件（请把整个工程文件夹一起上传）")
+    main_bytes = await main_file.read()
+    if len(main_bytes) > _AEP_MAIN_MAX:
+        raise HTTPException(status_code=400, detail=".aep 文件过大（>500MB），请先精简工程")
+    cache_id = hashlib.md5(main_bytes[:65536] + len(main_bytes).to_bytes(8, 'big')).hexdigest()[:16]
+    proj_dir = _AEP_CACHE_DIR / cache_id
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    # 计算相对路径的公共前缀（去掉用户选的顶层文件夹名）
+    rel_names = []
+    for f in files:
+        rel = _safe_relpath(f.filename or '')
+        if rel:
+            rel_names.append(rel)
+    # 找公共顶层目录
+    def top_dir(r: str) -> str:
+        return r.split('/')[0] if '/' in r else ''
+    tops = {top_dir(r) for r in rel_names if top_dir(r)}
+    strip_prefix = ''
+    if len(tops) == 1:
+        strip_prefix = next(iter(tops)) + '/'
+
+    # 诊断：只在文件名含不可见字符时打印（用 ascii() 转义，日志才看得出 \x00 之类）
+    suspicious = [ascii(f.filename) for f in files if f.filename and any(ord(c) < 32 or ord(c) == 127 for c in f.filename)]
+    if suspicious:
+        print(f"[aep] 文件名含控制字符 {len(suspicious)}/{len(files)}: {suspicious[:10]}", flush=True)
+
+    # 落盘所有文件
+    aep_path: Path | None = None
+    for f in files:
+        rel = _safe_relpath(f.filename or '')
+        if not rel:
+            continue
+        if strip_prefix and rel.startswith(strip_prefix):
+            rel = rel[len(strip_prefix):]
+        if not rel:
+            continue
+        dest = proj_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if f is main_file:
+            try:
+                dest.write_bytes(main_bytes)
+            except (OSError, ValueError) as e:
+                raise HTTPException(status_code=400, detail=f"工程文件名无法保存（{rel}）：{e}")
+            if dest.suffix.lower() in ('.aep', '.aepx'):
+                aep_path = dest
+        else:
+            data = await f.read()
+            if len(data) > _AEP_ASSET_MAX:
+                continue  # 跳过超大素材
+            try:
+                dest.write_bytes(data)
+            except (OSError, ValueError) as e:
+                # 单个素材落盘失败不该毁掉整个导入：跳过并记录
+                print(f"[aep] 素材跳过 {ascii(rel)}: {e}", flush=True)
+                continue
+    if aep_path is None:
+        # 兜底：主文件直接放在根
+        aep_path = proj_dir / _clean_ctl(main_file.filename or 'project.aep').split('/')[-1]
+        if not aep_path.exists():
+            aep_path.write_bytes(main_bytes)
+    return cache_id, aep_path
+
+
+@app.post("/api/aep/list")
+async def list_aep(files: list[UploadFile] = File(...)):
+    """上传 .aep + 素材文件夹，只返回合成清单 + 素材重链接状态（不解析图层）。"""
+    try:
+        cache_id, aep_path = await _save_aep_upload(files)
+    except HTTPException:
+        raise
+    try:
+        result = list_compositions(str(aep_path))
+        result['cache_id'] = cache_id
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AE 工程读取失败: {e}")
+
+
+@app.post("/api/aep/import")
+async def import_aep(files: list[UploadFile] = File(...), comp_index: int = 0, bake_expr: bool = False):
+    """上传 .aep + 素材文件夹，解析指定合成为中间 JSON。"""
+    try:
+        cache_id, aep_path = await _save_aep_upload(files)
+    except HTTPException:
+        raise
+    try:
+        result = parse_aep(str(aep_path), comp_index=comp_index, bake_expr=bake_expr)
+        result['cache_id'] = cache_id
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AE 工程解析失败: {e}")
+
+
+# 解析结果缓存：同一个 cache_id + 合成 + 烘焙开关只解析一次。
+# 19823106 这类工程单次解析 ~3 分钟，前端 fetch 超时是 180s —— 超过就「导入超时」，
+# 而重复点同一个合成还要再等一遍。键里带 .aep 的 mtime，换了文件自然失效。
+_AEP_PARSE_CACHE: dict[tuple, dict] = {}
+_AEP_PARSE_CACHE_MAX = 4
+
+
+@app.post("/api/aep/reimport")
+async def reimport_aep(req: AepReimportRequest):
+    """用缓存的工程换一个合成重新解析（免重复上传）"""
+    import re as _re
+    if not _re.fullmatch(r"[0-9a-f]{16}", req.cache_id):
+        raise HTTPException(status_code=400, detail="非法 cache_id")
+    proj_dir = _AEP_CACHE_DIR / req.cache_id
+    if not proj_dir.is_dir():
+        raise HTTPException(status_code=404, detail="缓存已失效，请重新上传工程")
+    # 找目录里的 .aep
+    aep_files = list(proj_dir.rglob('*.aep')) + list(proj_dir.rglob('*.aepx'))
+    if not aep_files:
+        raise HTTPException(status_code=404, detail="缓存中未找到 .aep 文件")
+    try:
+        mtime = aep_files[0].stat().st_mtime
+        ck = (req.cache_id, int(req.comp_index), int(bool(req.bake_expr)), round(mtime, 3))
+        if ck in _AEP_PARSE_CACHE:
+            return _AEP_PARSE_CACHE[ck]
+        result = parse_aep(str(aep_files[0]), comp_index=req.comp_index, bake_expr=req.bake_expr)
+        result['cache_id'] = req.cache_id
+        if len(_AEP_PARSE_CACHE) >= _AEP_PARSE_CACHE_MAX:
+            _AEP_PARSE_CACHE.pop(next(iter(_AEP_PARSE_CACHE)))
+        _AEP_PARSE_CACHE[ck] = result
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AE 工程解析失败: {e}")
+
+
+# ============== OfficeCLI 桥（白名单只读）：读 Word 剧本 / 体检导出 PPT ==============
+# 安全约束：
+# 1. 只允许 view/validate 等只读子命令的固定组合，不开放任意 officecli 命令
+# 2. 文件路径必须解析到项目目录内，且扩展名限 .docx/.xlsx/.pptx
+# 3. 每个命令 30s 超时，输出截断，防止异常大文件撑爆响应
+
+class OfficeFileRequest(BaseModel):
+    file: str  # 相对项目根目录的路径，如 demo_storyboard.docx 或 public/out.pptx
+
+_OFFICE_EXTS = {".docx", ".xlsx", ".pptx"}
+
+
+def _office_safe_path(rel: str) -> Path:
+    """相对项目根目录解析路径并校验安全性，不合法直接抛 400/404"""
+    root = Path(__file__).parent.parent.resolve()
+    p = (root / rel).resolve()
+    if p != root and root not in p.parents:
+        raise HTTPException(status_code=400, detail="路径必须位于项目目录内")
+    if p.suffix.lower() not in _OFFICE_EXTS:
+        raise HTTPException(status_code=400, detail="仅支持 .docx/.xlsx/.pptx 文件")
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"文件不存在：{rel}")
+    return p
+
+
+def _office_run(args: list[str]) -> tuple[bool, str]:
+    """跑一条 officecli 只读命令，返回 (是否成功, 截断后的输出)"""
+    from officecli_wrapper import run as officecli_run, OfficeCliError
+    try:
+        r = officecli_run(args, timeout=30)
+        return True, (r.stdout or "").strip()
+    except OfficeCliError as e:
+        return False, (e.stderr or "officecli 执行失败").strip()
+    except Exception as e:
+        return False, str(e)
+
+
+@app.get("/api/office/health")
+def office_health() -> dict:
+    """officecli 就绪探测（前端 office_status 工具用）"""
+    try:
+        exe = find_officecli()
+    except OfficeCliNotFound:
+        return {"ok": False, "reason": "not_found"}
+    try:
+        return {"ok": True, "version": officecli_version(), "exe": str(exe)}
+    except Exception as e:  # noqa: BLE001 —— 暴露真实原因便于线上诊断
+        return {"ok": False, "reason": f"{type(e).__name__}: {e}", "exe": str(exe)}
+
+
+@app.post("/api/office/read_text")
+def office_read_text(req: OfficeFileRequest) -> dict:
+    """用 officecli 抽取文档纯文本（AI 读 Word 剧本/分镜脚本用）"""
+    if not officecli_available():
+        return {"ok": False, "message": "officecli 未安装。安装：irm https://d.officecli.ai/install.ps1 | iex"}
+    p = _office_safe_path(req.file)
+    ok, out = _office_run(["view", str(p), "text"])
+    if not ok:
+        return {"ok": False, "message": f"officecli 读取失败：{out[:300]}"}
+    if not out.strip():
+        return {"ok": False, "message": f"「{req.file}」没有读到文字内容"}
+    return {"ok": True, "text": out}
+
+
+@app.post("/api/office/ppt_check")
+def office_ppt_check(req: OfficeFileRequest) -> dict:
+    """体检导出的 PPT：结构校验 + 问题扫描 + 统计，汇总为面板可读报告"""
+    if not officecli_available():
+        return {"ok": False, "message": "officecli 未安装。安装：irm https://d.officecli.ai/install.ps1 | iex"}
+    p = _office_safe_path(req.file)
+    if p.suffix.lower() != ".pptx":
+        raise HTTPException(status_code=400, detail="ppt_check 仅支持 .pptx")
+    sections: list[str] = []
+    all_ok = True
+    for title, args in [
+        ("结构校验", ["validate", str(p)]),
+        ("问题扫描", ["view", str(p), "issues", "--limit", "10"]),
+        ("文档统计", ["view", str(p), "stats"]),
+    ]:
+        ok, out = _office_run(args)
+        if not ok:
+            all_ok = False
+        sections.append(f"【{title}】" + ("" if ok else "失败：") + "\n" + out[:800])
+    head = "PPT 体检通过 ✅" if all_ok else "PPT 体检发现问题 ⚠️"
+    return {"ok": all_ok, "report": head + "\n\n" + "\n\n".join(sections)}
+
+
+# ============== OfficeCLI 桥（白名单读写）：AI 直接查看/修改导出的 PPT ==============
+# 闭环：导出（自研引擎）→ 体检（ppt_check）→ AI 修复（ppt_cmd）→ 复检
+# 安全约束：
+# 1. 子命令白名单（get/query/view/validate/help 只读，set/add/remove/move/swap 写）
+# 2. 写操作执行前自动备份原文件到同目录 _ppt_backups/（时间戳命名，可反复回退）
+# 3. 不开放 raw/raw-set/create/merge/import/batch 等高危或复杂命令
+
+class OfficeCmdRequest(BaseModel):
+    file: str  # 相对项目根目录的 pptx/docx/xlsx 路径
+    args: list[str]  # officecli 参数（首词为子命令，不含文件路径），如 ["set", "/slide[1]/shape[1]", "--prop", "color=#ff0000"]
+
+
+_OFFICE_READ_CMDS = {"get", "query", "view", "validate", "help", "stats"}
+_OFFICE_WRITE_CMDS = {"set", "add", "remove", "move", "swap"}
+_OFFICE_ALL_CMDS = _OFFICE_READ_CMDS | _OFFICE_WRITE_CMDS
+
+
+def _backup_office_file(p: Path) -> Path:
+    """写操作前备份原文件到同目录 _ppt_backups/（时间戳命名，同一天多次修改不互相覆盖）"""
+    import shutil
+    import time
+    bdir = p.parent / "_ppt_backups"
+    bdir.mkdir(exist_ok=True)
+    bpath = bdir / f"{p.stem}_{time.strftime('%Y%m%d_%H%M%S')}{p.suffix}"
+    shutil.copy2(p, bpath)
+    return bpath
+
+
+@app.post("/api/office/ppt_cmd")
+def office_cmd(req: OfficeCmdRequest) -> dict:
+    """执行白名单内的 officecli 命令（AI 查看/修改 PPT 用）。
+    args 首词必须是白名单子命令；help 子命令不需要真实文件（查命令语法用）"""
+    if not officecli_available():
+        return {"ok": False, "message": "officecli 未安装。安装：irm https://d.officecli.ai/install.ps1 | iex"}
+    if not req.args:
+        raise HTTPException(status_code=400, detail="args 不能为空")
+    verb = req.args[0].lower()
+    if verb not in _OFFICE_ALL_CMDS:
+        raise HTTPException(status_code=400, detail=f"不允许的子命令「{verb}」。白名单：{sorted(_OFFICE_ALL_CMDS)}")
+    rest = req.args[1:]
+
+    # help：查 officecli 能力参考（元素类型/属性名），不需要真实文件
+    if verb == "help":
+        ok, out = _office_run(["help", *rest])
+        return {"ok": ok, "message": out[:3000] if ok else f"查询失败：{out[:300]}"}
+
+    p = _office_safe_path(req.file)
+
+    # 写操作：先备份再执行，改坏了可从备份还原
+    backup_note = ""
+    if verb in _OFFICE_WRITE_CMDS:
+        try:
+            bpath = _backup_office_file(p)
+            backup_note = f"（已备份原文件到 {bpath.name}）"
+        except Exception:
+            return {"ok": False, "message": "备份原文件失败，为安全起见已取消执行本次修改"}
+
+    ok, out = _office_run([verb, str(p), *rest])
+    if not ok:
+        return {"ok": False, "message": f"officecli {verb} 失败：{out[:500]}"}
+    return {"ok": True, "message": (out[:3000] or "执行成功") + backup_note}
+
+
+# ============== 媒体代理转码（ProRes/qtrle 等 → H.264 预览代理件） ==============
+# 背景：浏览器原生解不了 ProRes / qtrle 编码的 MOV（画布无画面、时长探测失败）。
+# 本机 ffmpeg（full build）两者都能解 → 转成 H.264 MP4 代理件供前端预览；
+# 原始文件仍由前端持有（dataURL），仅预览走代理件，不影响素材替换与导出。
+# 缓存：按内容 sha256 落盘 _media_proxy_cache/{hash}.mp4，同一素材只转一次。
+
+import hashlib
+import shutil
+import subprocess
+
+_MEDIA_PROXY_DIR = Path(__file__).parent / "_media_proxy_cache"
+_MEDIA_PROXY_DIR.mkdir(exist_ok=True)
+_MEDIA_PROXY_MAX = 500 * 1024 * 1024  # 单文件上限，防超大视频撑爆磁盘/内存
+
+# Chrome/Edge 原生可解码的视频编码；不在此列才需要代理件
+_BROWSER_PLAYABLE_CODECS = {"h264", "vp8", "vp9", "av1"}
+
+
+def _ffmpeg_tool(name: str) -> str | None:
+    """找 ffmpeg/ffprobe 可执行文件（依赖 PATH）。找不到返回 None。"""
+    return shutil.which(name)
+
+
+def _ffprobe_video_info(path: Path) -> dict | None:
+    """ffprobe 读第一个视频流的 codec/pix_fmt。失败返回 None。"""
+    ffprobe = _ffmpeg_tool("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name,pix_fmt",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        import json as _json
+        streams = _json.loads(r.stdout or "{}").get("streams") or []
+        if not streams:
+            return None
+        pix = streams[0].get("pix_fmt") or ""
+        return {
+            "codec": streams[0].get("codec_name"),
+            "pixFmt": pix,
+            # 常见带 alpha 的像素格式（yuva* / *argb / *rgba 等）——代理件转 H.264 会丢 alpha，如实告知前端
+            "hasAlpha": pix.startswith("yuva") or pix.endswith(("argb", "rgba", "bgra", "abgr")),
+        }
+    except Exception:
+        return None
+
+
+@app.post("/api/media/proxy")
+async def media_proxy(file: UploadFile = File(...)):
+    """浏览器不可解码视频（ProRes/qtrle MOV 等）的预览代理件。
+
+    返回:
+      - {ok, action:"original", codec}  浏览器能播，前端继续用原始 dataURL
+      - {ok, action:"proxy", url, codec, hasAlpha}  已转出 H.264 代理件，前端预览用该 URL
+      - {ok:false, message}  ffmpeg 不可用/转码失败（前端静默降级，不报错）
+    """
+    ffmpeg = _ffmpeg_tool("ffmpeg")
+    if not ffmpeg:
+        return {"ok": False, "message": "本机未找到 ffmpeg（PATH），无法生成预览代理件"}
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="空文件")
+    if len(data) > _MEDIA_PROXY_MAX:
+        return {"ok": False, "message": f"文件超过 {_MEDIA_PROXY_MAX // 1024 // 1024}MB，跳过代理转码"}
+
+    content_hash = hashlib.sha256(data).hexdigest()
+    # 缓存两个候选：带 alpha 的走 .webm（VP9），否则 .mp4（H.264）。
+    # 先按扩展名探一遍，命中就直接返回，不必把大文件再读一次。
+    for _ext, _mt in ((".webm", "video/webm"), (".mp4", "video/mp4")):
+        _p = _MEDIA_PROXY_DIR / f"{content_hash}{_ext}"
+        if _p.exists() and _p.stat().st_size > 0:
+            return {"ok": True, "action": "proxy", "url": f"/api/media/proxy_file/{content_hash}{_ext}", "cached": True}
+
+    with tempfile.TemporaryDirectory(prefix="wancai_media_proxy_") as tmp:
+        in_path = Path(tmp) / "input"
+        in_path.write_bytes(data)
+        info = _ffprobe_video_info(in_path)
+        codec = (info or {}).get("codec")
+        has_alpha = bool((info or {}).get("hasAlpha"))
+        if codec in _BROWSER_PLAYABLE_CODECS and not has_alpha:
+            return {"ok": True, "action": "original", "codec": codec}
+        if not info:
+            return {"ok": False, "message": "ffprobe 无法识别该文件（可能不是视频）"}
+
+        # 🔴 带 alpha 的素材不能用 H.264：H.264 没有 alpha 通道，透明区会变成黑块
+        #    （qtrle/ProRes 4444 这类 MG 装饰动画就是这个坑）。改用 VP8/VP9 的 yuva420p 保留透明，
+        #    Chromium/Electron 原生支持 webm+alpha。
+        if has_alpha:
+            out_name = f"{content_hash}.webm"
+            out_tmp = Path(tmp) / "proxy.webm"
+            cmd = [
+                ffmpeg, "-y", "-v", "error", "-i", str(in_path),
+                "-map", "0:v:0", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                "-crf", "34", "-b:v", "0", "-cpu-used", "8", "-row-mt", "1",
+                "-an", str(out_tmp),
+            ]
+        else:
+            out_name = f"{content_hash}.mp4"
+            out_tmp = Path(tmp) / "proxy.mp4"
+            # 转码：H.264 兼容一切浏览器；faststart 让 <video> 边下边播
+            cmd = [
+                ffmpeg, "-y", "-v", "error", "-i", str(in_path),
+                "-map", "0:v:0", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-crf", "23", "-preset", "veryfast",
+                "-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", str(out_tmp),
+            ]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "message": "转码超时（>30 分钟），跳过代理"}
+        if r.returncode != 0 or not out_tmp.exists() or out_tmp.stat().st_size == 0:
+            return {"ok": False, "message": f"转码失败: {(r.stderr or '')[:300]}"}
+        shutil.copy2(out_tmp, _MEDIA_PROXY_DIR / out_name)
+
+    return {
+        "ok": True, "action": "proxy", "cached": False,
+        "url": f"/api/media/proxy_file/{out_name}",
+        "codec": codec, "hasAlpha": has_alpha,
+    }
+
+
+@app.get("/api/media/proxy_file/{name}")
+def media_proxy_file(name: str):
+    """取已缓存的预览代理件。文件名强制为 64 位 hex + .mp4/.webm，杜绝路径穿越。"""
+    import re as _re
+    m = _re.fullmatch(r"([0-9a-f]{64})\.(mp4|webm)", name)
+    if not m:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    p = _MEDIA_PROXY_DIR / name
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="代理件不存在或已过期")
+    mt = "video/webm" if m.group(2) == "webm" else "video/mp4"
+    return FileResponse(p, media_type=mt, filename=name)
+
+
+# ============== 视频 AI 抠像（RVM，后端推理） ==============
+# 实现在 matte_api.py（独立 APIRouter，可以单独部署到云主机）：
+#   · 本地开发：挂在这个后端下，路径照旧 /api/matte/*，前端零改动
+#   · 云端部署：uvicorn matte_api:app --host 0.0.0.0 --port 8799
+# 为什么拆出去：独立成服务后，云端不必装 langchain / whisper / torch / demucs
+# 这一堆重依赖（省好几 GB 镜像和几十秒冷启动）。
+# ⚠️ 不要再把实现抄回来——两份定义必然漂移，改一边忘一边是最难查的 bug。
+from matte_api import router as _matte_router  # noqa: E402
+
+app.include_router(_matte_router)
+
+
+# ============== 统一启动入口（云端发布 / 本地直接运行共用） ==============
+# 读取 PORT 环境变量（云端发布工具注入；本地缺省 3000），绑定 0.0.0.0。
+# 这样启动命令无需写死端口，也不依赖部署工具对 $PORT 占位符的替换。
+# 注意：用 `uvicorn main:app` 启动时不会走到这里（uvicorn 直接加载 app 对象），
+# 仅当以 `python main.py` 运行时才生效，二者行为一致。
+if __name__ == "__main__":
+    import uvicorn as _uvicorn
+
+    _port = int(os.environ.get("PORT") or "3000")
+    _uvicorn.run("main:app", host="0.0.0.0", port=_port)

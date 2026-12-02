@@ -1,0 +1,1399 @@
+// src/engine/proceduralEngine.ts
+var DEF = {
+  cylinders: 4,
+  spacing: 95,
+  blockColor: "#5b6470",
+  metalColor: "#9aa3b2",
+  crankColor: "#3f4753"
+};
+function buildEngineModel(opts = {}) {
+  const o = { ...DEF, ...opts };
+  const n2 = Math.max(1, Math.min(8, Math.round(o.cylinders ?? DEF.cylinders)));
+  const sp = Math.max(40, o.spacing ?? DEF.spacing);
+  const parts = [];
+  const blockW = Math.max(280, n2 * sp + 90);
+  parts.push({
+    id: "block",
+    label: "\u7F38\u4F53",
+    kind: "box",
+    w: blockW,
+    h: 300,
+    cx: 0,
+    cy: 30,
+    color: o.blockColor
+  });
+  const r = 34;
+  for (let i = 0; i < n2; i++) {
+    const cxx = (i - (n2 - 1) / 2) * sp;
+    parts.push({
+      id: `piston_${i}`,
+      label: `\u6D3B\u585E${i + 1}`,
+      kind: "cylinder",
+      w: r * 2,
+      h: r * 2,
+      cx: cxx,
+      cy: -175,
+      color: o.metalColor
+    });
+  }
+  for (let i = 0; i < n2; i++) {
+    const cxx = (i - (n2 - 1) / 2) * sp;
+    parts.push({
+      id: `rod_${i}`,
+      label: `\u8FDE\u6746${i + 1}`,
+      kind: "box",
+      w: 20,
+      h: 130,
+      cx: cxx,
+      cy: -80,
+      color: o.metalColor
+    });
+  }
+  const crankW = blockW + 40;
+  parts.push({
+    id: "crank",
+    label: "\u66F2\u8F74",
+    kind: "cylinder",
+    w: crankW,
+    h: 56,
+    cx: 0,
+    cy: 45,
+    rotateZ: 90,
+    color: o.crankColor
+  });
+  const flyX = crankW / 2 + 30;
+  parts.push({
+    id: "flywheel",
+    label: "\u98DE\u8F6E",
+    kind: "torus",
+    w: 150,
+    h: 150,
+    cx: flyX,
+    cy: 45,
+    color: o.crankColor
+  });
+  return parts;
+}
+
+// src/three3d/primitives.ts
+var PRIMITIVE_DEFS = [
+  { kind: "box", name: "\u7ACB\u65B9\u4F53", geo: "extrude", depth: 100 },
+  { kind: "plane", name: "\u5E73\u677F", geo: "extrude", depth: 20 },
+  { kind: "cylinder", name: "\u5706\u67F1", geo: "extrude", depth: 100 },
+  { kind: "torus", name: "\u5706\u73AF", geo: "extrude", depth: 100 },
+  { kind: "prism", name: "\u68F1\u67F1", geo: "extrude", depth: 100 },
+  { kind: "sphere", name: "\u7403\u4F53", geo: "solid", depth: 100 },
+  { kind: "cone", name: "\u5706\u9525", geo: "solid", depth: 100 },
+  { kind: "pyramid", name: "\u68F1\u9525", geo: "solid", depth: 100 }
+];
+var PRIMITIVE_NAME = Object.fromEntries(
+  PRIMITIVE_DEFS.map((d) => [d.kind, d.name])
+);
+function primitiveDef(kind) {
+  return PRIMITIVE_DEFS.find((d) => d.kind === kind) ?? PRIMITIVE_DEFS[0];
+}
+var n = (v) => String(Math.round(v * 100) / 100);
+function circle(cx, cy, r, ccw = false) {
+  const k = 0.5522847498 * r;
+  const s = ccw ? -1 : 1;
+  return [
+    `M ${n(cx)} ${n(cy - r)}`,
+    `C ${n(cx + s * k)} ${n(cy - r)} ${n(cx + s * r)} ${n(cy - k)} ${n(cx + s * r)} ${n(cy)}`,
+    `C ${n(cx + s * r)} ${n(cy + k)} ${n(cx + s * k)} ${n(cy + r)} ${n(cx)} ${n(cy + r)}`,
+    `C ${n(cx - s * k)} ${n(cy + r)} ${n(cx - s * r)} ${n(cy + k)} ${n(cx - s * r)} ${n(cy)}`,
+    `C ${n(cx - s * r)} ${n(cy - k)} ${n(cx - s * k)} ${n(cy - r)} ${n(cx)} ${n(cy - r)}`,
+    "Z"
+  ].join(" ");
+}
+function poly(pts) {
+  return `${pts.map((p, i) => `${i === 0 ? "M" : "L"} ${n(p[0])} ${n(p[1])}`).join(" ")} Z`;
+}
+function primitivePathD(kind, w, h) {
+  const W = Math.max(1, w);
+  const H = Math.max(1, h);
+  const s = Math.min(W, H);
+  const cx = W / 2;
+  const cy = H / 2;
+  switch (kind) {
+    case "box": {
+      const x0 = cx - s / 2;
+      const y0 = cy - s / 2;
+      return `M ${n(x0)} ${n(y0)} H ${n(x0 + s)} V ${n(y0 + s)} H ${n(x0)} Z`;
+    }
+    case "plane":
+      return `M 0 0 H ${n(W)} V ${n(H)} H 0 Z`;
+    case "cylinder":
+    case "sphere":
+      return circle(cx, cy, s / 2);
+    case "torus": {
+      const ro = s / 2;
+      const ri = ro * 0.42;
+      return `${circle(cx, cy, ro)} ${circle(cx, cy, ri, true)}`;
+    }
+    case "prism": {
+      const r = s / 2;
+      const pts = [];
+      for (let i = 0; i < 6; i++) {
+        const a = i * Math.PI / 3;
+        pts.push([cx + r * Math.cos(a), cy + r * Math.sin(a)]);
+      }
+      return poly(pts);
+    }
+    case "cone":
+    case "pyramid":
+      return `M ${n(cx)} ${n(cy - s / 2)} L ${n(cx + s / 2)} ${n(cy + s / 2)} L ${n(cx - s / 2)} ${n(cy + s / 2)} Z`;
+  }
+}
+
+// src/engine/pptTokens.ts
+var FONT_STACK = '"Microsoft YaHei","PingFang SC",sans-serif';
+var LINE_HEIGHT = 1.3;
+var TEXT_H_RATIO = 1.8;
+var PPT_SLIDE = { width: 1280, height: 720 };
+var SAFE = {
+  /** 左右页边距 = W × 0.07 */
+  padX: 0.07,
+  /** 内容区起点 = H × 0.2（页标题占上部 20%） */
+  contentTop: 0.2,
+  /** 底部留白 = H × 0.08 */
+  bottom: 0.08,
+  /** 版心（live area）**上**边距 = H × 该值 —— AI 自由落点不得越过的「上版心线」。
+   *
+   *  来源：参考模板实测（2026-10-08，脚本 `tmp/_probe/_measure_livearea.py`）
+   *    `D:\PPT模板\中小学精品课\语文\“文学之乡·师生共读”课程资源.pptx`
+   *    · 16:9（13.333×7.5 in）· 30 页 · 母版/版式**只有页脚·页码占位符**（没有正文占位符）
+   *      → 设计侧给不出正文版心，只能按**逐页内容包围盒**统计（已剔除全出血背景层）。
+   *    · 实测（换算到 1920×1080）：
+   *        上边距 min=56.7 / p10=60.2 / 中位=167.5 / p75=185.9 px
+   *        下边距 min=21.8 / p10=59.4 / 中位=106.4 / p75=161.0 px
+   *  → 取 **p10**（= 90% 的页面都守住的那条线）上下各 ≈60px = 0.055 作为版心线。
+   *    突破它的只有 p5（装饰图出血）与 p29（结尾页居中大字幕），属设计豁免。
+   *    186px 那条是「内容页标题带」的位置（美术选择），不是安全线，故不用它。
+   *
+   *  ⚠️ 只作用于**新建/落点**（`pptBounds.fitElementToLiveArea`）；
+   *    越界修复（`pptSpec.clampElement`）仍用 0，否则会把存量工程的全出血底图拽进版心。
+   *
+   *  📎 与既有生成端的关系（2026-10-08 `tmp/_probe/_livearea_audit.mjs` 实测 14 套版式）：
+   *    · **上下**：正文页文字本来就落在版心内（页标题 y=108 > 59、正文底 ≤1021）→ 版心在上下方向
+   *      与既有版式**一致**，不需要改任何版式几何；
+   *    · **左右**：既有版式自有两套页边距 —— 风格卡几何用 0.065·W（125px，见 `DEFAULTS.titleX/bodyX`）、
+   *      网格版式用 `SAFE.padX` 0.07·W（134px）；封面/结尾装饰件**故意出血**到 0 与画布外。
+   *      → 版心左右见 `liveLeft/liveRight`（2026-10-08 老板拍板 = 各 20px @1920），
+   *        比既有页边距**更宽**（允许 AI 用到更宽的横向空间），且既有版式不受影响。
+   *      ⚠️ 版心**绝不用作校验/修复框**：它只是「AI 自由落点的建议框」，
+   *         不是「存量元素的合规判据」（存量装饰本就故意出血。别拿它去判/修存量页）。 */
+  liveTop: 0.055,
+  /** 版心（live area）**下**边距 = H × 该值（来源与取值口径同 `liveTop`）。 */
+  liveBottom: 0.055,
+  /** 版心（live area）**左**边距 = W × 该值 —— 2026-10-08 老板拍板：两侧各 **20px**（@ 设计基准 1920×1080）。
+   *  以「20px ÷ 设计基准宽」存储 → 换画布等比缩放（4K 左留白 = 40px），与 `liveTop` 同一套换算。
+   *  ⚠️ 只作用于 AI **自由落点**（`pptBounds.fitElementToLiveArea`）；
+   *     **不动** `SAFE.padX`（那是既有版式的页边距，改它会动到 11 套版式几何）。 */
+  liveLeft: 20 / PPT_SLIDE.width,
+  /** 版心（live area）**右**边距 = W × 该值（口径同 `liveLeft`）。 */
+  liveRight: 20 / PPT_SLIDE.width,
+  /** 元素夹回时允许贴边的最小安全内缩（越界修复用，默认 0 = 直接夹到画布边界）。
+   *  消费者：`pptBounds.fitElementToCanvas`（AI 制作 PPT 的尺寸约束层）。 */
+  minInset: 0
+};
+var QUALITY = {
+  /** 相邻字号档位的最小倍数（标题 / 正文）
+   *  🔴 2026-11-04 由 1.35 降到 **1.2**，实测依据：
+   *    `D:\PPT模板\中小学精品课\精选课件` 11 份真课件，内页标题 30 磅 / 正文 28 磅 = **1.07 倍**。
+   *    旧值 1.35 会把正文硬压到「标题 ÷ 1.35」——标题 33.6 磅时正文只剩 24.9 磅，
+   *    再经过取整就是 22.5 磅，**直接踩穿 GB40070-2021 的 24 磅红线**（真机实测 4 页全红）。
+   *    真实课件的层次不靠字号拉开，靠**颜色 + 加粗 + 下划线**，所以这里只守住「标题必须略大」。 */
+  minTypeRatio: 1.2,
+  /** 卡片填充与页面底色的最小亮度差（HSL 亮度 0~1），低于此值判定「看不见」 */
+  minSurfaceContrast: 0.06,
+  /** 对比度不足时把填充透明度抬到该下限 */
+  surfaceOpacityFloor: 0.16,
+  /** 文字元素的最小可读字号（px，画布坐标） */
+  minFontSize: 12,
+  /** 单页允许的**字体族**数上限（R3-2）：超过则 repairScene 统一到出现最多的那一族。
+   *  与质量门禁（pptGate.VIS.fontMax）同源 —— 判定与修复共用一份，改一处两边同步。 */
+  fontFamiliesMax: 2,
+  /** 单页允许的**主色**数上限（R3-2）：超过则 repairScene 收敛装饰色到主色。
+   *  与质量门禁（pptGate.VIS.paletteMax）同源。 */
+  paletteMax: 4
+};
+function clampNum(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+// src/engine/textBox.ts
+var TEXT_MIN_WIDTH = 200;
+var TEXT_W_RATIO = 1.2;
+function estimateTextBox(text, fontSize) {
+  const fs2 = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 64;
+  const raw = typeof text === "string" ? text : String(text ?? "");
+  const lines = raw.split("\n");
+  const lineCount = Math.max(1, lines.length);
+  let longest = 0;
+  for (const line of lines) if (line.length > longest) longest = line.length;
+  const width = Math.max(TEXT_MIN_WIDTH, Math.round(longest * fs2 * TEXT_W_RATIO));
+  const height = Math.round(fs2 * TEXT_H_RATIO * lineCount);
+  return { width, height, lines: lineCount };
+}
+
+// src/engine/pptBounds.ts
+var BLEED_RE = /背景|遮罩|底图/;
+var ZERO_INSETS = { top: 0, bottom: 0, left: 0, right: 0 };
+function normInsets(inset) {
+  if (typeof inset === "number") {
+    const v = Number.isFinite(inset) && inset > 0 ? inset : 0;
+    return { top: v, bottom: v, left: v, right: v };
+  }
+  if (!inset) return ZERO_INSETS;
+  const n2 = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+  return { top: n2(inset.top), bottom: n2(inset.bottom), left: n2(inset.left), right: n2(inset.right) };
+}
+function liveAreaInsets(W, H) {
+  return {
+    top: Math.round(H * SAFE.liveTop),
+    bottom: Math.round(H * SAFE.liveBottom),
+    left: Math.round(W * SAFE.liveLeft),
+    right: Math.round(W * SAFE.liveRight)
+  };
+}
+function liveAreaRect(W, H) {
+  const ins = liveAreaInsets(W, H);
+  return {
+    x: ins.left,
+    y: ins.top,
+    width: Math.max(1, W - ins.left - ins.right),
+    height: Math.max(1, H - ins.top - ins.bottom)
+  };
+}
+function fitElementToCanvas(el, W, H, inset = SAFE.minInset) {
+  let moved = false;
+  let scaled = false;
+  const canvasW = Math.max(1, W);
+  const canvasH = Math.max(1, H);
+  const bleed = BLEED_RE.test(el.name ?? "");
+  const ins = bleed ? ZERO_INSETS : normInsets(inset);
+  const maxW = Math.max(1, canvasW - ins.left - ins.right);
+  const maxH = Math.max(1, canvasH - ins.top - ins.bottom);
+  if (!bleed) {
+    const s = Math.min(1, maxW / Math.max(1, el.width), maxH / Math.max(1, el.height));
+    if (s < 1) {
+      el.width = Math.max(1, Math.round(el.width * s));
+      el.height = Math.max(1, Math.round(el.height * s));
+      if (el.type === "text") {
+        const p = el.props;
+        if (p && typeof p.fontSize === "number" && p.fontSize > 0) {
+          p.fontSize = Math.max(QUALITY.minFontSize, Math.round(p.fontSize * s));
+          el.height = Math.max(el.height, Math.round(p.fontSize * TEXT_H_RATIO));
+        }
+      }
+      scaled = true;
+    }
+    if (el.width > maxW) el.width = Math.round(maxW);
+    if (el.height > maxH) el.height = Math.round(maxH);
+  }
+  const maxX = Math.max(ins.left, canvasW - ins.right - el.width);
+  const maxY = Math.max(ins.top, canvasH - ins.bottom - el.height);
+  const nx = clampNum(el.x, ins.left, maxX);
+  const ny = clampNum(el.y, ins.top, maxY);
+  if (nx !== el.x || ny !== el.y) {
+    el.x = Math.round(nx);
+    el.y = Math.round(ny);
+    moved = true;
+  }
+  return { moved, scaled };
+}
+function fitElementToLiveArea(el, W, H) {
+  return fitElementToCanvas(el, W, H, liveAreaInsets(W, H));
+}
+
+// src/engine/easing.ts
+var c1 = 1.70158;
+var c2 = c1 * 1.525;
+var c4 = 2 * Math.PI / 3;
+var c5 = 2 * Math.PI / 4.5;
+function bounceOut(x) {
+  const n1 = 7.5625;
+  const d1 = 2.75;
+  if (x < 1 / d1) return n1 * x * x;
+  if (x < 2 / d1) return n1 * (x -= 1.5 / d1) * x + 0.75;
+  if (x < 2.5 / d1) return n1 * (x -= 2.25 / d1) * x + 0.9375;
+  return n1 * (x -= 2.625 / d1) * x + 0.984375;
+}
+function springOut(t, params) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  const stiffness = params?.stiffness ?? 120;
+  const damping = params?.damping ?? 14;
+  const mass = params?.mass ?? 1;
+  const v0 = params?.velocity ?? 0;
+  const omega0 = Math.sqrt(stiffness / mass);
+  const zeta = damping / (2 * Math.sqrt(mass * stiffness));
+  const dt = t;
+  if (zeta >= 1) {
+    if (zeta === 1) {
+      return 1 - (1 + omega0 * dt) * Math.exp(-omega0 * dt);
+    }
+    const r = Math.sqrt(zeta * zeta - 1);
+    const a = -zeta + r;
+    const b = -zeta - r;
+    const A = (v0 - b * omega0) / ((a - b) * omega0);
+    const B = (a * omega0 - v0) / ((a - b) * omega0);
+    return 1 - A * Math.exp(a * omega0 * dt) - B * Math.exp(b * omega0 * dt);
+  }
+  const omegaD = omega0 * Math.sqrt(1 - zeta * zeta);
+  const envelope = Math.exp(-zeta * omega0 * dt);
+  const cosT = Math.cos(omegaD * dt);
+  const sinT = Math.sin(omegaD * dt);
+  const c = (v0 + zeta * omega0) / omegaD;
+  return 1 - envelope * (cosT + c * sinT);
+}
+var EASINGS = {
+  linear: (x) => x,
+  // CSS ease 的近似
+  ease: (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,
+  easeIn: (x) => x * x * x,
+  easeOut: (x) => 1 - Math.pow(1 - x, 3),
+  easeInOut: (x) => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2,
+  backOut: (x) => 1 + (c1 + 1) * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2),
+  bounceOut,
+  elasticOut: (x) => x === 0 ? 0 : x === 1 ? 1 : Math.pow(2, -10 * x) * Math.sin((x * 10 - 0.75) * c4) + 1,
+  // spring 占位：实际物理积分由 applyEasing 第三参 springParams 驱动
+  spring: (x) => springOut(x),
+  // cubicBezier 占位：实际曲线由 applyEasing 第二参 bezierPoints 驱动
+  // 此处用 CSS ease 的近似控制点作为默认值，确保未传 bezierPoints 时也有合理曲线
+  cubicBezier: (x) => cubicBezierY(x, 0.25, 0.1, 0.25, 1)
+};
+function cubicBezierY(t, x1, y1, x2, y2) {
+  if (t <= 0) return 0;
+  if (t >= 1) return 1;
+  const cx = 3 * x1;
+  const bx = 3 * (x2 - x1) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * y1;
+  const by = 3 * (y2 - y1) - cy;
+  const ay = 1 - cy - by;
+  let s = t;
+  for (let i = 0; i < 8; i++) {
+    const x = ((ax * s + bx) * s + cx) * s - t;
+    if (Math.abs(x) < 1e-7) break;
+    const dx = (3 * ax * s + 2 * bx) * s + cx;
+    if (Math.abs(dx) < 1e-7) break;
+    s -= x / dx;
+  }
+  if (s < 0) s = 0;
+  else if (s > 1) s = 1;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 24; i++) {
+    const x = ((ax * s + bx) * s + cx) * s;
+    if (Math.abs(x - t) < 1e-7) break;
+    if (x < t) lo = s;
+    else hi = s;
+    s = (lo + hi) / 2;
+  }
+  return ((ay * s + by) * s + cy) * s;
+}
+var RIG_EASINGS = {
+  linear: (t) => t,
+  smooth: (t) => t * t * (3 - 2 * t),
+  in: (t) => t * t * t,
+  out: (t) => 1 - Math.pow(1 - t, 3),
+  inOut: (t) => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2,
+  // easeOutBack：到达终点前冲过头再回弹（c1=1.70158 是经典过冲系数）
+  outBack: (t) => {
+    const c12 = 1.70158;
+    const c3 = c12 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c12 * Math.pow(t - 1, 2);
+  },
+  bounceOut: EASINGS.bounceOut,
+  elasticOut: EASINGS.elasticOut,
+  spring: EASINGS.spring
+};
+
+// src/assets/audioDef.ts
+var C4 = 60;
+function buildProgression(chords, beatsPerChord, bpm, opts) {
+  const beat = 60 / bpm;
+  const events = [];
+  chords.forEach((chord, ci) => {
+    const start = ci * beatsPerChord * beat;
+    const chordLen = beatsPerChord * beat;
+    events.push({ t: start, midi: chord[0] - 12, dur: chordLen * 0.9, wave: opts.bassWave, gain: opts.bassGain });
+    if (opts.arp) {
+      const steps = beatsPerChord * 2;
+      for (let i = 0; i < steps; i++) {
+        const note = chord[i % chord.length];
+        events.push({ t: start + i * beat * 0.5, midi: note, dur: beat * 0.45, wave: opts.wave, gain: opts.arpGain });
+      }
+    } else {
+      for (const n2 of chord) {
+        events.push({ t: start, midi: n2, dur: chordLen * 0.95, wave: opts.wave, gain: opts.arpGain });
+      }
+    }
+  });
+  return { events, loopSeconds: chords.length * beatsPerChord * beat };
+}
+var MUSIC_TRACKS = [
+  {
+    id: "cheerful",
+    name: "\u8F7B\u5FEB\u65CB\u5F8B",
+    loopSeconds: 8,
+    build: () => {
+      const chords = [
+        [C4, C4 + 4, C4 + 7],
+        [C4 - 3, C4, C4 + 4],
+        [C4 - 4, C4, C4 + 5],
+        [C4 - 5, C4 - 1, C4 + 2]
+      ];
+      return buildProgression(chords, 4, 120, { arp: true, bassGain: 0.16, arpGain: 0.12, wave: "triangle", bassWave: "sine" }).events;
+    }
+  },
+  {
+    id: "calm",
+    name: "\u8212\u7F13\u6C1B\u56F4",
+    loopSeconds: 16,
+    build: () => {
+      const chords = [
+        [C4, C4 + 4, C4 + 7],
+        [C4 - 5, C4 - 1, C4 + 2],
+        [C4 - 3, C4, C4 + 4],
+        [C4 - 4, C4, C4 + 5]
+      ];
+      const pad = buildProgression(chords, 4, 60, { arp: false, bassGain: 0.1, arpGain: 0.08, wave: "sine", bassWave: "sine" }).events;
+      const melody = [C4 + 7, C4 + 9, C4 + 12, C4 + 9, C4 + 7, C4 + 4, C4 + 2, C4 + 4];
+      melody.forEach((m, i) => pad.push({ t: i * 2, midi: m, dur: 1.8, wave: "triangle", gain: 0.09 }));
+      return pad;
+    }
+  },
+  {
+    id: "energetic",
+    name: "\u6D3B\u529B\u8282\u62CD",
+    loopSeconds: 7.5,
+    build: () => {
+      const bpm = 128;
+      const beat = 60 / bpm;
+      const events = [];
+      const bassLine = [C4 - 12, C4 - 12, C4 - 5, C4 - 12, C4 - 12, C4 - 4, C4 - 5, C4 - 7];
+      bassLine.forEach((m, i) => {
+        events.push({ t: i * beat, midi: m, dur: beat * 0.8, wave: "square", gain: 0.08 });
+      });
+      for (let i = 0; i < 16; i++) {
+        events.push({ t: i * beat * 0.5, midi: 36, dur: 0.08, wave: "sine", gain: i % 2 === 0 ? 0.35 : 0.12 });
+      }
+      const chords = [[C4, C4 + 4, C4 + 7], [C4 - 4, C4, C4 + 5]];
+      chords.forEach((chord, ci) => {
+        for (const n2 of chord) {
+          events.push({ t: ci * 4 * beat, midi: n2 + 12, dur: beat * 3.6, wave: "sawtooth", gain: 0.03 });
+        }
+      });
+      return events;
+    }
+  }
+];
+var SFX_LIST = [
+  { id: "whoosh", name: "\u55D6", dur: 0.35 },
+  { id: "swoosh", name: "\u547C\u5578", dur: 0.5 },
+  { id: "pop", name: "\u5575", dur: 0.14 },
+  { id: "ding", name: "\u53EE", dur: 0.6 },
+  { id: "click", name: "\u5494\u54D2", dur: 0.05 },
+  { id: "rise", name: "\u4E0A\u5347\u97F3", dur: 0.6 },
+  { id: "chime", name: "\u98CE\u94C3", dur: 0.91 },
+  { id: "drum", name: "\u9F13\u70B9", dur: 0.25 }
+];
+function getMusicDef(id) {
+  return MUSIC_TRACKS.find((m) => m.id === id);
+}
+function musicLoopSeconds(id) {
+  const def = getMusicDef(id);
+  return def ? def.loopSeconds : 8;
+}
+
+// server/headless/executor.ts
+import * as fs from "node:fs";
+import * as path from "node:path";
+var EASING_NAMES = Object.keys(EASINGS);
+var AI_TRANSITIONS = [
+  { value: "none", label: "\u65E0", when: "\u76F4\u63A5\u786C\u5207\uFF0C\u8282\u594F\u5FEB" },
+  { value: "fade", label: "\u6DE1\u5165\u6DE1\u51FA", when: "\u6700\u901A\u7528\uFF0C\u53D9\u4E8B\u5E73\u7F13" },
+  { value: "dissolve", label: "\u6EB6\u89E3", when: "\u67D4\u548C\u8FC7\u6E21\uFF0C\u6BD4 fade \u66F4\u6709\u8D28\u611F" },
+  { value: "slideLeft", label: "\u5411\u5DE6\u6ED1\u5165", when: "\u6A2A\u5411\u63A8\u8FDB\uFF0C\u6BB5\u843D\u987A\u63A5" },
+  { value: "slideRight", label: "\u5411\u53F3\u6ED1\u5165", when: "\u56DE\u9000/\u5012\u53D9\u611F" },
+  { value: "slideUp", label: "\u5411\u4E0A\u6ED1\u5165", when: "\u5185\u5BB9\u5411\u4E0A\u6EDA\u52A8\uFF0C\u50CF\u7FFB\u9875" },
+  { value: "slideDown", label: "\u5411\u4E0B\u6ED1\u5165", when: "\u4E0B\u62C9\u63ED\u793A" },
+  { value: "pushLeft", label: "\u5411\u5DE6\u63A8\u79FB", when: "\u4E24\u753B\u9762\u4E00\u8D77\u79FB\u52A8\uFF0C\u8FDE\u7EED\u611F\u5F3A" },
+  { value: "pushUp", label: "\u5411\u4E0A\u63A8\u79FB", when: "\u5217\u8868/\u6B65\u9AA4\u9010\u6761\u63A8\u8FDB" },
+  { value: "zoom", label: "\u7F29\u653E\u8FDB\u5165", when: "\u5F3A\u8C03\u3001\u955C\u5934\u63A8\u8FDB" },
+  { value: "rotate", label: "\u65CB\u8F6C\u8FDB\u5165", when: "\u6D3B\u6CFC\u3001\u53D1\u5E03\u611F" },
+  { value: "flip", label: "\u7FFB\u8F6C", when: "\u5361\u7247\u7FFB\u9762\u3001\u5BF9\u6BD4\u4E24\u7248" },
+  { value: "wipe", label: "\u6A2A\u5411\u64E6\u9664", when: "\u5E72\u51C0\u7684\u63ED\u793A" },
+  { value: "circle", label: "\u5706\u5F62\u6269\u6563", when: "\u805A\u7126\u5230\u67D0\u4E2A\u70B9" },
+  { value: "blurDissolve", label: "\u6A21\u7CCA\u6EB6\u89E3", when: "\u68A6\u5E7B\u3001\u56DE\u5FC6\u6BB5\u843D" },
+  { value: "glitch", label: "\u6545\u969C", when: "\u79D1\u6280/\u8D5B\u535A/\u9519\u8BEF\u611F" },
+  { value: "flash", label: "\u95EA\u5149", when: "\u5F3A\u8282\u594F\u5207\u6362\u70B9\uFF08\u914D\u9F13\u70B9\uFF09" },
+  { value: "lightWipe", label: "\u5149\u7EBF\u64E6\u9664", when: "\u9AD8\u6863\u3001\u53D1\u5E03\u4F1A" },
+  { value: "pagePeel", label: "\u7FFB\u9875", when: "\u4E66\u9875/\u6587\u6863\u611F" },
+  { value: "elasticZoom", label: "\u5F39\u6027\u7F29\u653E", when: "\u8F7B\u5FEB\u3001\u5361\u901A" }
+];
+var TRANSITION_VALUES = new Set(AI_TRANSITIONS.map((t) => t.value));
+var TRANSITION_DUR_DEFAULT = 0.6;
+var TRANSITION_DUR_MIN = 0.2;
+var TRANSITION_DUR_MAX = 3;
+function resolveTransition(raw) {
+  const o = raw && typeof raw === "object" ? raw : {};
+  let type = typeof o.type === "string" ? o.type.trim() : "";
+  let warn;
+  if (!type) {
+    type = "fade";
+  } else if (!TRANSITION_VALUES.has(type)) {
+    warn = `\u672A\u77E5\u8F6C\u573A\u300C${type}\u300D\u5DF2\u56DE\u9000\u4E3A fade\uFF08\u53EF\u7528\uFF1A${AI_TRANSITIONS.slice(0, 6).map((t) => t.value).join("/")} \u2026\uFF09`;
+    type = "fade";
+  }
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const rawDur = Number(o.duration);
+  let duration;
+  if (!Number.isFinite(rawDur) || rawDur <= 0) {
+    duration = TRANSITION_DUR_DEFAULT;
+  } else {
+    duration = round2(Math.min(TRANSITION_DUR_MAX, Math.max(TRANSITION_DUR_MIN, rawDur)));
+    if (Math.abs(duration - rawDur) > 5e-3) {
+      const msg = `\u8F6C\u573A\u65F6\u957F ${round2(rawDur)}s \u8D85\u51FA ${TRANSITION_DUR_MIN}~${TRANSITION_DUR_MAX}s\uFF0C\u5DF2\u6536\u4E3A ${duration}s`;
+      warn = warn ? `${warn}\uFF1B${msg}` : msg;
+    }
+  }
+  return { type, duration, warn };
+}
+var AUDIO_MAX_PER_SCENE = 4;
+var DEFAULT_STEP_CAP = 64;
+var BASE_MATERIAL = {
+  acceptsLights: true,
+  acceptsShadows: true,
+  castsShadows: false,
+  ambient: 50,
+  diffuse: 50,
+  specular: 5,
+  shininess: 50,
+  metalness: 0,
+  roughness: 65,
+  emissive: 0,
+  opacity: 100,
+  reflectivity: 50,
+  normalStrength: 100,
+  envIntensity: 50,
+  transmission: 0,
+  ior: 33,
+  thickness: 20,
+  materialName: ""
+};
+var ENGINE_MATERIAL = { ...BASE_MATERIAL, metalness: 35, roughness: 40, envIntensity: 60 };
+var LAYER_STYLE = { opacity: 1, blendMode: "normal", visible: true };
+var _idc = 0;
+function uid(p = "el") {
+  return `${p}_${(++_idc).toString(36)}${Date.now().toString(36).slice(-3)}`;
+}
+function shapeD(shape, w, h) {
+  const W = Math.max(1, w), H = Math.max(1, h);
+  const r = Math.min(W, H) / 2;
+  const cx = W / 2, cy = H / 2;
+  const n2 = (v) => String(Math.round(v * 100) / 100);
+  switch (shape) {
+    case "rect":
+      return `M 0 0 H ${n2(W)} V ${n2(H)} H 0 Z`;
+    case "triangle":
+      return `M ${n2(cx)} 0 L ${n2(W)} ${n2(H)} L 0 ${n2(H)} Z`;
+    case "star": {
+      const pts = [];
+      for (let i = 0; i < 10; i++) {
+        const rad = i % 2 === 0 ? r : r * 0.45;
+        const a = -Math.PI / 2 + i * Math.PI / 5;
+        pts.push(`${n2(cx + rad * Math.cos(a))} ${n2(cy + rad * Math.sin(a))}`);
+      }
+      return "M " + pts.join(" L ") + " Z";
+    }
+    case "circle":
+    default:
+      return `M ${n2(cx)} ${n2(cy - r)} C ${n2(cx + r * 0.5523)} ${n2(cy - r)} ${n2(cx + r)} ${n2(cy - r * 0.5523)} ${n2(cx + r)} ${n2(cy)} C ${n2(cx + r)} ${n2(cy + r * 0.5523)} ${n2(cx + r * 0.5523)} ${n2(cy + r)} ${n2(cx)} ${n2(cy + r)} C ${n2(cx - r * 0.5523)} ${n2(cy + r)} ${n2(cx - r)} ${n2(cy + r * 0.5523)} ${n2(cx - r)} ${n2(cy)} C ${n2(cx - r)} ${n2(cy - r * 0.5523)} ${n2(cx - r * 0.5523)} ${n2(cy - r)} Z`;
+  }
+}
+function doCreateEngine(args, scene, width, height) {
+  const opts = {
+    cylinders: typeof args.cylinders === "number" ? args.cylinders : void 0,
+    metalColor: typeof args.metalColor === "string" ? args.metalColor : void 0
+  };
+  const parts = buildEngineModel(opts);
+  if (!parts.length) return { ids: [], warn: "create_engine \u6CA1\u6709\u751F\u6210\u4EFB\u4F55\u90E8\u4EF6" };
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of parts) {
+    minX = Math.min(minX, p.cx - p.w / 2);
+    maxX = Math.max(maxX, p.cx + p.w / 2);
+    minY = Math.min(minY, p.cy - p.h / 2);
+    maxY = Math.max(maxY, p.cy + p.h / 2);
+  }
+  const bw = Math.max(1, maxX - minX);
+  const bh = Math.max(1, maxY - minY);
+  const la = liveAreaRect(width, height);
+  const s = Math.min(1, la.width / bw, la.height / bh);
+  const scale = Math.round(s * 1e3) / 1e3;
+  const targetCx = la.x + la.width / 2;
+  const targetCy = la.y + la.height / 2;
+  const modelCx = (minX + maxX) / 2;
+  const modelCy = (minY + maxY) / 2;
+  const ids = [];
+  const zBase = scene.elements.length;
+  parts.forEach((p, idx) => {
+    const w = Math.max(2, Math.round(p.w * scale));
+    const h = Math.max(2, Math.round(p.h * scale));
+    const px = targetCx + (p.cx - modelCx) * scale;
+    const py = targetCy + (p.cy - modelCy) * scale;
+    const el = {
+      id: `engine.${p.id}`,
+      type: "path",
+      name: `\u53D1\u52A8\u673A\xB7${p.label}`,
+      x: Math.round(px - w / 2),
+      y: Math.round(py - h / 2),
+      width: w,
+      height: h,
+      rotation: 0,
+      opacity: 1,
+      zIndex: zBase + idx,
+      locked: false,
+      hidden: false,
+      flipX: false,
+      flipY: false,
+      animations: [],
+      layerStyle: { ...LAYER_STYLE },
+      is3D: true,
+      geometryOptions: {
+        // 挤出厚度也按同比例缩，否则小画布上会变成「又薄又宽」的怪形状
+        extrusionDepth: Math.max(1, Math.round(primitiveDef(p.kind).depth * scale)),
+        bevelSize: 0,
+        bevelStyle: "none",
+        primitive: { kind: p.kind }
+      },
+      props: { d: primitivePathD(p.kind, w, h), fill: p.color, stroke: "#1e293b", strokeWidth: 0, kind: "pen" },
+      materialOptions: { ...ENGINE_MATERIAL },
+      rotateX: p.rotateX ?? 0,
+      rotateY: p.rotateY ?? 0,
+      rotateZ: p.rotateZ ?? 0,
+      keyframes: []
+    };
+    scene.elements.push(el);
+    ids.push(el.id);
+  });
+  const warn = scale < 0.999 ? `\u53D1\u52A8\u673A\u6574\u4F53\u7F29\u653E\u5230 ${Math.round(scale * 100)}%\uFF08\u539F ${Math.round(bw)}x${Math.round(bh)} \u8D85\u51FA\u753B\u5E03 ${width}x${height}\uFF09\uFF0C\u5728\u5176\u4E0A\u6253\u5173\u952E\u5E27\u65F6\u4F4D\u79FB\u91CF\u8BF7\u6309\u7F29\u653E\u540E\u6BD4\u4F8B\u7ED9` : void 0;
+  return { ids, warn };
+}
+function doCreateShape(args, scene, canvasW, canvasH) {
+  const shape = String(args.shape ?? "circle");
+  const color = typeof args.color === "string" ? args.color : "#4f8cff";
+  const warnings = [];
+  const sizeRaw = Number.isFinite(Number(args.size)) ? Number(args.size) : 120;
+  const maxSize = Math.max(10, Math.min(canvasW, canvasH));
+  let size = Math.max(10, Math.round(sizeRaw));
+  if (sizeRaw < 10 || sizeRaw > maxSize) {
+    size = Math.max(10, Math.min(maxSize, Math.round(sizeRaw)));
+    warnings.push(`\u5F62\u72B6\u5C3A\u5BF8 ${sizeRaw}px \u8D85\u51FA [10, ${maxSize}]\uFF0C\u5DF2\u94B3\u5236\u4E3A ${size}px`);
+  }
+  const cx = Number.isFinite(Number(args.x)) ? Number(args.x) : canvasW / 2;
+  const cy = Number.isFinite(Number(args.y)) ? Number(args.y) : canvasH / 2;
+  const rotation = Number.isFinite(Number(args.rotation)) ? Number(args.rotation) : 0;
+  const id = typeof args.id === "string" && args.id ? args.id : uid("shape");
+  const el = {
+    id,
+    type: "path",
+    name: `\u5F62\u72B6\xB7${shape}`,
+    x: Math.round(cx - size / 2),
+    y: Math.round(cy - size / 2),
+    width: size,
+    height: size,
+    rotation,
+    opacity: 1,
+    zIndex: scene.elements.length,
+    locked: false,
+    hidden: false,
+    flipX: false,
+    flipY: false,
+    animations: [],
+    layerStyle: { ...LAYER_STYLE },
+    is3D: false,
+    geometryOptions: { extrusionDepth: 20, bevelSize: 0, bevelStyle: "none", primitive: { kind: "plane" } },
+    props: { d: shapeD(shape, size, size), fill: color, stroke: "#1e293b", strokeWidth: 0, kind: "pen" },
+    materialOptions: { ...BASE_MATERIAL },
+    rotateX: 0,
+    rotateY: 0,
+    rotateZ: 0,
+    keyframes: []
+  };
+  const fit = fitElementToLiveArea(el, canvasW, canvasH);
+  if (fit.scaled || fit.moved) {
+    el.props.d = shapeD(shape, el.width, el.height);
+    warnings.push(`\u5F62\u72B6\u5DF2\u6536\u8FDB\u7248\u5FC3\uFF1A${el.width}x${el.height}@(${el.x},${el.y})` + (fit.scaled ? `\uFF08\u5C3A\u5BF8 ${size}\u2192${el.width}\uFF09` : ""));
+  }
+  scene.elements.push(el);
+  return { ok: true, id, warn: warnings.length ? warnings.join("\uFF1B") : void 0 };
+}
+var TEXT_FONT_MIN = 8;
+function doCreateText(args, scene, canvasW, canvasH) {
+  const text = typeof args.text === "string" ? args.text : "";
+  if (!text.trim()) return { ok: false, warn: "create_text \u7F3A\u5C11 text\uFF08\u7A7A\u6587\u5B57\u5DF2\u8DF3\u8FC7\uFF09" };
+  let warn;
+  const maxFs = Math.round(Math.min(canvasW, canvasH) / 2);
+  let fs2 = Number.isFinite(Number(args.fontSize)) ? Number(args.fontSize) : 64;
+  if (fs2 < TEXT_FONT_MIN || fs2 > maxFs) {
+    const clamped = Math.max(TEXT_FONT_MIN, Math.min(maxFs, fs2));
+    warn = `\u5B57\u53F7 ${fs2}px \u8D85\u51FA [${TEXT_FONT_MIN}, ${maxFs}]\uFF0C\u5DF2\u94B3\u5236\u4E3A ${clamped}px`;
+    fs2 = clamped;
+  }
+  const color = typeof args.color === "string" && args.color ? args.color : "#ffffff";
+  const bold = args.bold === void 0 ? true : args.bold !== false;
+  const italic = args.italic === true;
+  const alignRaw = typeof args.align === "string" ? args.align : "center";
+  const align = alignRaw === "left" || alignRaw === "right" ? alignRaw : "center";
+  const { width: boxW, height: boxH } = estimateTextBox(text, fs2);
+  const cx = Number.isFinite(Number(args.x)) ? Number(args.x) : canvasW / 2;
+  const cy = Number.isFinite(Number(args.y)) ? Number(args.y) : canvasH / 2;
+  const el = {
+    id: typeof args.id === "string" && args.id ? args.id : uid("text"),
+    type: "text",
+    name: `\u6587\u5B57\xB7${text.replace(/\n/g, " ").slice(0, 8)}`,
+    x: Math.round(cx - boxW / 2),
+    y: Math.round(cy - boxH / 2),
+    width: boxW,
+    height: boxH,
+    rotation: 0,
+    opacity: 1,
+    zIndex: scene.elements.length,
+    locked: false,
+    hidden: false,
+    flipX: false,
+    flipY: false,
+    animations: [],
+    layerStyle: { ...LAYER_STYLE },
+    props: {
+      text,
+      fontSize: fs2,
+      color,
+      bold,
+      italic,
+      align,
+      fontFamily: FONT_STACK,
+      lineHeight: LINE_HEIGHT,
+      strokeColor: "#000000",
+      strokeWidth: 0,
+      shadow: false
+    },
+    keyframes: []
+  };
+  const fit = fitElementToLiveArea(el, canvasW, canvasH);
+  if (fit.scaled) {
+    const p = el.props;
+    warn = [warn, `\u6587\u5B57\u8F83\u5BBD\uFF0C\u5DF2\u6309\u753B\u5E03\u7B49\u6BD4\u7F29\u5230 ${el.width}x${el.height}\uFF08\u5B57\u53F7 ${fs2}\u2192${p.fontSize}\uFF09`].filter(Boolean).join("\uFF1B");
+  }
+  scene.elements.push(el);
+  return { ok: true, id: String(el.id), warn };
+}
+var KF_NUMERIC = ["x", "y", "width", "height", "scaleX", "scaleY", "rotation", "rotateZ", "opacity"];
+var KF_DELTA = {
+  x: "dx",
+  y: "dy",
+  width: "dwidth",
+  height: "dheight",
+  scaleX: "dscaleX",
+  scaleY: "dscaleY",
+  rotation: "drotation",
+  rotateZ: "drotateZ",
+  opacity: "dopacity"
+};
+var KF_BASE = { scaleX: 1, scaleY: 1, rotation: 0, rotateZ: 0, opacity: 1 };
+function elCurrentValue(el, k) {
+  const v = el[k];
+  if (typeof v === "number") return v;
+  return KF_BASE[k] ?? 0;
+}
+function doAddKeyframe(args, scene) {
+  const eid = String(args.elementId ?? "");
+  const t = Number(args.time);
+  if (!eid || !Number.isFinite(t)) return { ok: false, warn: "add_keyframe \u7F3A elementId \u6216 time" };
+  const el = scene.elements.find((e) => e.id === eid);
+  if (!el) return { ok: false, warn: `\u627E\u4E0D\u5230\u5143\u7D20 ${eid}` };
+  const kf = { id: uid("kf"), time: t };
+  let warn;
+  if (typeof args.easing === "string" && args.easing) {
+    if (EASING_NAMES.includes(args.easing)) kf.easing = args.easing;
+    else warn = `\u672A\u77E5\u7F13\u52A8 ${args.easing}\uFF0C\u8BE5\u5E27\u6CBF\u7528\u7F3A\u7701 ease\uFF08\u53EF\u7528\uFF1A${EASING_NAMES.join(" / ")}\uFF09`;
+  }
+  for (const k of KF_NUMERIC) {
+    const dk = KF_DELTA[k];
+    if (typeof args[dk] === "number") {
+      kf[k] = Math.round((elCurrentValue(el, k) + Number(args[dk])) * 1e3) / 1e3;
+    } else if (typeof args[k] === "number") {
+      kf[k] = Number(args[k]);
+    }
+  }
+  el.keyframes.push(kf);
+  return { ok: true, warn };
+}
+function doCreateImage(args, scene, projectW, projectH) {
+  const assetId = String(args.assetId ?? "");
+  const x = Number.isFinite(Number(args.x)) ? Number(args.x) : 0;
+  const y = Number.isFinite(Number(args.y)) ? Number(args.y) : 0;
+  const w = Number.isFinite(Number(args.width)) && Number(args.width) > 0 ? Number(args.width) : projectW;
+  const h = Number.isFinite(Number(args.height)) && Number(args.height) > 0 ? Number(args.height) : projectH;
+  const fit = args.fit === "contain" || args.fit === "cover" ? args.fit : "fill";
+  const name = typeof args.name === "string" && args.name ? args.name : "\u56FE\u7247";
+  const el = {
+    id: uid("el"),
+    type: "image",
+    name,
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(w),
+    height: Math.round(h),
+    rotation: 0,
+    opacity: 1,
+    zIndex: scene.elements.length,
+    locked: false,
+    hidden: false,
+    flipX: false,
+    flipY: false,
+    animations: [],
+    layerStyle: { ...LAYER_STYLE },
+    props: { assetId, fit },
+    keyframes: []
+  };
+  scene.elements.push(el);
+  return el.id;
+}
+function doCreateAudio(args, scene) {
+  if (scene.audios.length >= AUDIO_MAX_PER_SCENE) {
+    return { ok: false, warn: `\u672C\u573A\u666F\u97F3\u8F68\u5DF2\u8FBE\u4E0A\u9650 ${AUDIO_MAX_PER_SCENE} \u6761\uFF0C\u591A\u4F59\u7684 create_audio \u5DF2\u8DF3\u8FC7` };
+  }
+  const kind = String(args.kind ?? "music").toLowerCase() === "sfx" ? "sfx" : "music";
+  const trackId = String(args.track ?? "").trim();
+  const isMusic = kind === "music";
+  const known = isMusic ? MUSIC_TRACKS.some((t) => t.id === trackId) : SFX_LIST.some((s) => s.id === trackId);
+  if (!trackId) {
+    return { ok: false, warn: `create_audio \u7F3A\u5C11 track\uFF08${isMusic ? "\u66F2\u76EE" : "\u97F3\u6548"} id\uFF09\uFF0C\u5DF2\u8DF3\u8FC7` };
+  }
+  if (!known) {
+    const avail = isMusic ? MUSIC_TRACKS.map((t) => t.id) : SFX_LIST.map((s) => s.id);
+    return { ok: false, warn: `\u672A\u77E5\u97F3\u9891\u300C${trackId}\u300D\uFF08kind=${kind}\uFF09\uFF0C\u53EF\u7528\uFF1A${avail.join("/")}` };
+  }
+  const name = typeof args.name === "string" && args.name ? args.name : isMusic ? `BGM\xB7${MUSIC_TRACKS.find((t) => t.id === trackId)?.name ?? trackId}` : `\u97F3\u6548\xB7${SFX_LIST.find((s) => s.id === trackId)?.name ?? trackId}`;
+  const start = Number.isFinite(Number(args.start)) && Number(args.start) > 0 ? Number(args.start) : 0;
+  const volRaw = Number(args.volume);
+  const volume = Math.min(1, Math.max(0, Number.isFinite(volRaw) && volRaw > 0 ? volRaw : isMusic ? 0.25 : 0.7));
+  const durRaw = Number(args.duration);
+  const duration = Number.isFinite(durRaw) && durRaw > 0 ? Math.round(durRaw * 100) / 100 : isMusic ? 0 : 1;
+  const fadeIn = Number.isFinite(Number(args.fadeIn)) ? Math.max(0, Number(args.fadeIn)) : isMusic ? 0.5 : 0;
+  const fadeOut = Number.isFinite(Number(args.fadeOut)) ? Math.max(0, Number(args.fadeOut)) : isMusic ? 1 : 0;
+  const loop = typeof args.loop === "boolean" ? args.loop : isMusic;
+  const track = {
+    id: uid("aud"),
+    name,
+    source: "synth",
+    data: isMusic ? trackId : `sfx:${trackId}`,
+    start: Math.round(start * 100) / 100,
+    duration,
+    volume: Math.round(volume * 1e3) / 1e3,
+    fadeIn: Math.round(fadeIn * 100) / 100,
+    fadeOut: Math.round(fadeOut * 100) / 100,
+    loop
+  };
+  scene.audios.push(track);
+  return { ok: true, id: track.id };
+}
+function maxScaleOf(el) {
+  let sx = typeof el.scaleX === "number" ? el.scaleX : 1;
+  let sy = typeof el.scaleY === "number" ? el.scaleY : 1;
+  for (const kf of el.keyframes ?? []) {
+    if (typeof kf.scaleX === "number") sx = Math.max(sx, kf.scaleX);
+    if (typeof kf.scaleY === "number") sy = Math.max(sy, kf.scaleY);
+  }
+  return { sx, sy };
+}
+var OUT_TOL = 2;
+function selfCheck(project, imageIds) {
+  const issues = [];
+  const W = project.width, H = project.height;
+  project.scenes.forEach((scene, si) => {
+    const tag = project.scenes.length > 1 ? `\u7B2C ${si + 1} \u573A` : "";
+    if (scene.elements.length === 0) {
+      issues.push({
+        code: "empty_scene",
+        level: "blocking",
+        scene: si,
+        msg: `${tag}\u573A\u666F\u6CA1\u6709\u4EFB\u4F55\u5143\u7D20\uFF08calls \u91CC\u53EF\u80FD\u53EA\u6709 add_keyframe\uFF0C\u6216 create_* \u5168\u90E8\u5931\u8D25\uFF09`
+      });
+      return;
+    }
+    const seen = /* @__PURE__ */ new Map();
+    for (const el of scene.elements) {
+      const n2 = (seen.get(el.id) ?? 0) + 1;
+      seen.set(el.id, n2);
+      if (n2 === 2) {
+        issues.push({
+          code: "dup_id",
+          level: "blocking",
+          scene: si,
+          elementId: el.id,
+          msg: `${tag}\u5143\u7D20 id\u300C${el.id}\u300D\u91CD\u590D\uFF1Aadd_keyframe \u53EA\u4F1A\u4F5C\u7528\u4E8E\u7B2C\u4E00\u4E2A\uFF0C\u5176\u4F59\u5143\u7D20\u6536\u4E0D\u5230\u52A8\u753B`
+        });
+      }
+    }
+    let animatedCount = 0;
+    for (const raw of scene.elements) {
+      const el = raw;
+      const kfs = raw.keyframes ?? [];
+      const isImage = imageIds.has(el.id);
+      if (!isImage) {
+        const { sx, sy } = maxScaleOf(raw);
+        const ex = Math.max(1, sx), ey = Math.max(1, sy);
+        const ccx = el.x + el.width / 2, ccy = el.y + el.height / 2;
+        let left = ccx - el.width * ex / 2, right = ccx + el.width * ex / 2;
+        let top = ccy - el.height * ey / 2, bottom = ccy + el.height * ey / 2;
+        for (const kf of kfs) {
+          const kx = typeof kf.x === "number" ? kf.x : el.x;
+          const ky = typeof kf.y === "number" ? kf.y : el.y;
+          const kw = (typeof kf.width === "number" ? kf.width : el.width) * ex;
+          const kh = (typeof kf.height === "number" ? kf.height : el.height) * ey;
+          left = Math.min(left, kx);
+          right = Math.max(right, kx + kw);
+          top = Math.min(top, ky);
+          bottom = Math.max(bottom, ky + kh);
+        }
+        if (left < -OUT_TOL || top < -OUT_TOL || right > W + OUT_TOL || bottom > H + OUT_TOL) {
+          issues.push({
+            code: "out_of_canvas",
+            level: "blocking",
+            scene: si,
+            elementId: el.id,
+            msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u8D85\u51FA\u753B\u5E03\uFF1A\u5B9E\u5360 x[${Math.round(left)}, ${Math.round(right)}] y[${Math.round(top)}, ${Math.round(bottom)}]\uFF0C\u753B\u5E03 ${W}\xD7${H}`
+          });
+        }
+      }
+      for (let i = 1; i < kfs.length; i++) {
+        if (Number(kfs[i].time) < Number(kfs[i - 1].time)) {
+          issues.push({
+            code: "kf_time_order",
+            level: "blocking",
+            scene: si,
+            elementId: el.id,
+            msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u5173\u952E\u5E27\u65F6\u95F4\u5012\u5E8F\uFF1A\u7B2C ${i} \u5E27 ${kfs[i].time}s \u65E9\u4E8E\u524D\u4E00\u5E27 ${kfs[i - 1].time}s`
+          });
+          break;
+        }
+      }
+      if (kfs.length === 0) {
+        if (!isImage) {
+          issues.push({
+            code: "static_element",
+            level: "notice",
+            scene: si,
+            elementId: el.id,
+            msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u6CA1\u6709\u4EFB\u4F55\u5173\u952E\u5E27\uFF0C\u6574\u6BB5\u9759\u6B62`
+          });
+        }
+      } else {
+        animatedCount++;
+        if (kfs.length >= 2) {
+          const keys = /* @__PURE__ */ new Set();
+          for (const kf of kfs) for (const k of Object.keys(kf)) {
+            if (k !== "id" && k !== "time" && k !== "easing" && typeof kf[k] === "number") keys.add(k);
+          }
+          if (keys.size === 0) {
+            issues.push({
+              code: "kf_no_change",
+              level: "notice",
+              scene: si,
+              elementId: el.id,
+              msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u6709 ${kfs.length} \u4E2A\u5173\u952E\u5E27\u4F46\u6CA1\u6709\u4EFB\u4F55\u53EF\u52A8\u753B\u5C5E\u6027\uFF08\u53EA\u6709\u65F6\u95F4\uFF0C\u753B\u9762\u4E0D\u4F1A\u53D8\uFF09`
+            });
+          } else {
+            const same = [...keys].every((k) => {
+              const vals = kfs.map((kf) => typeof kf[k] === "number" ? kf[k] : null);
+              const first = vals[0];
+              return vals.every((v) => v === null || v === first);
+            });
+            if (same) {
+              issues.push({
+                code: "kf_no_change",
+                level: "notice",
+                scene: si,
+                elementId: el.id,
+                msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u5173\u952E\u5E27\u5C5E\u6027\u503C\u5168\u7A0B\u4E0D\u53D8\uFF08${[...keys].join("/")}\uFF09\uFF0C\u753B\u9762\u4E0D\u4F1A\u52A8`
+              });
+            }
+          }
+        }
+      }
+      for (const kf of kfs) {
+        if (typeof kf.opacity === "number" && (kf.opacity < 0 || kf.opacity > 1)) {
+          issues.push({
+            code: "opacity_range",
+            level: "notice",
+            scene: si,
+            elementId: el.id,
+            msg: `${tag}\u5143\u7D20\u300C${el.name || el.id}\u300D\u4E0D\u900F\u660E\u5EA6 ${kf.opacity} \u8D85\u51FA 0~1\uFF08${kf.time}s\uFF09`
+          });
+          break;
+        }
+      }
+    }
+    if (animatedCount === 0 && scene.elements.length > 0) {
+      const onlyImages = scene.elements.every((e) => imageIds.has(e.id));
+      if (!onlyImages) {
+        issues.push({
+          code: "no_animation",
+          level: "notice",
+          scene: si,
+          msg: `${tag}\u573A\u666F\u91CC\u6CA1\u6709\u4EFB\u4F55\u5143\u7D20\u5E26\u5173\u952E\u5E27\uFF0C\u6574\u6BB5\u662F\u9759\u6B62\u753B\u9762`
+        });
+      }
+    }
+    const isLastScene = si === project.scenes.length - 1;
+    const tr = scene.transition;
+    if (!isLastScene && tr && tr.type !== "none") {
+      if (tr.duration >= scene.duration - 1e-3) {
+        issues.push({
+          code: "transition_too_long",
+          level: "blocking",
+          scene: si,
+          msg: `${tag}\u8F6C\u573A\u300C${tr.type}\u300D\u65F6\u957F ${tr.duration}s \u2265 \u672C\u573A\u65F6\u957F ${scene.duration}s\uFF08\u6574\u573A\u90FD\u5728\u8F6C\u573A\u91CC\uFF0C\u5185\u5BB9\u770B\u4E0D\u6E05\uFF09`
+        });
+      } else if (tr.duration > scene.duration * 0.6) {
+        issues.push({
+          code: "transition_too_long",
+          level: "notice",
+          scene: si,
+          msg: `${tag}\u8F6C\u573A\u300C${tr.type}\u300D\u5360\u4E86\u672C\u573A ${Math.round(tr.duration / scene.duration * 100)}% \u7684\u65F6\u957F\uFF0C\u504F\u957F`
+        });
+      }
+    }
+    const tracks = scene.audios;
+    const seenAudio = /* @__PURE__ */ new Set();
+    for (const a of tracks) {
+      const st = Number(a.start) || 0;
+      const du = Number(a.duration) || 0;
+      const data = String(a.data ?? "");
+      const label = String(a.name ?? data);
+      if (st + du > scene.duration + 0.05) {
+        issues.push({
+          code: "audio_out_of_range",
+          level: "notice",
+          scene: si,
+          msg: `${tag}\u97F3\u8F68\u300C${label}\u300D\u5230 ${Math.round((st + du) * 100) / 100}s \u624D\u7ED3\u675F\uFF0C\u8D85\u51FA\u672C\u573A\u65F6\u957F ${scene.duration}s\uFF08\u5C3E\u90E8\u4F1A\u88AB\u5207\u6389\uFF09`
+        });
+      }
+      if (seenAudio.has(data)) {
+        issues.push({
+          code: "audio_dup",
+          level: "notice",
+          scene: si,
+          msg: `${tag}\u97F3\u8F68\u300C${label}\u300D\u91CD\u590D\uFF08${data}\uFF09\uFF1A\u540C\u4E00\u6BB5\u53E0\u4E24\u6761\u4F1A\u53D8\u6210\u53CC\u500D\u97F3\u91CF`
+        });
+      }
+      seenAudio.add(data);
+      if (typeof a.volume === "number" && (a.volume < 0 || a.volume > 1)) {
+        issues.push({
+          code: "audio_volume_range",
+          level: "notice",
+          scene: si,
+          msg: `${tag}\u97F3\u8F68\u300C${label}\u300D\u97F3\u91CF ${a.volume} \u8D85\u51FA 0~1`
+        });
+      }
+    }
+  });
+  return issues;
+}
+function makeScene(index, transition) {
+  return {
+    id: uid("scene"),
+    name: `\u573A\u666F ${index + 1}`,
+    duration: 5,
+    elements: [],
+    background: { type: "color", value: "#f5f7fa" },
+    transition: transition ? { type: transition.type, duration: transition.duration } : { type: "fade", duration: TRANSITION_DUR_DEFAULT },
+    subtitles: [],
+    camera: [],
+    audios: []
+  };
+}
+function runPlan(plan, jobdir) {
+  const width = Number.isFinite(Number(plan.width)) && Number(plan.width) > 0 ? Math.round(Number(plan.width)) : 1280;
+  const height = Number.isFinite(Number(plan.height)) && Number(plan.height) > 0 ? Math.round(Number(plan.height)) : 720;
+  const fps = 30;
+  const project = {
+    id: uid("proj"),
+    name: plan.prompt ? `Agent\xB7${String(plan.prompt).slice(0, 20)}` : "Agent \u5DE5\u7A0B",
+    width,
+    height,
+    fps,
+    scenes: [],
+    symbols: [],
+    bin: [],
+    updatedAt: Date.now()
+  };
+  const warnings = [];
+  const sceneSpecs = Array.isArray(plan.scenes) && plan.scenes.length ? plan.scenes : [{ duration: plan.duration, calls: plan.calls }];
+  const capRaw = Number(plan.stepCap);
+  const stepCap = Number.isFinite(capRaw) && capRaw > 0 ? Math.floor(capRaw) : DEFAULT_STEP_CAP;
+  const flat = [];
+  sceneSpecs.forEach((sp, si) => {
+    for (const c of sp.calls ?? []) flat.push({ si, call: c });
+  });
+  const kept = flat.length > stepCap ? flat.slice(0, stepCap) : flat;
+  const dropped = flat.length - kept.length;
+  if (dropped > 0) {
+    warnings.push(`\u5DE5\u5177\u8C03\u7528 ${flat.length} \u4E2A\u8D85\u8FC7\u5355\u4EFB\u52A1\u4E0A\u9650 ${stepCap}\uFF0C\u5DF2\u622A\u65AD\u6389\u672B\u5C3E ${dropped} \u4E2A`);
+  }
+  const byScene = /* @__PURE__ */ new Map();
+  for (const it of kept) {
+    const arr = byScene.get(it.si) ?? [];
+    arr.push(it.call);
+    byScene.set(it.si, arr);
+  }
+  const imageIds = /* @__PURE__ */ new Set();
+  let keyframeCount = 0;
+  let totalElements = 0;
+  const sceneSummaries = [];
+  for (let si = 0; si < sceneSpecs.length; si++) {
+    const spec = sceneSpecs[si];
+    const calls = byScene.get(si) ?? [];
+    if (calls.length === 0 && si > 0) continue;
+    const tr = resolveTransition(spec.transition ?? plan.transition);
+    if (tr.warn) warnings.push(spec.transition ? `\u7B2C ${si + 1} \u573A${tr.warn}` : tr.warn);
+    const scene = makeScene(si, tr);
+    project.scenes.push(scene);
+    for (const call of calls) {
+      try {
+        if (call.tool === "create_engine") {
+          const r = doCreateEngine(call.args ?? {}, scene, width, height);
+          if (r.warn) warnings.push(r.warn);
+        } else if (call.tool === "create_shape") {
+          const r = doCreateShape(call.args ?? {}, scene, width, height);
+          if (r.warn) warnings.push(r.warn);
+        } else if (call.tool === "create_text") {
+          const r = doCreateText(call.args ?? {}, scene, width, height);
+          if (r.warn) warnings.push(r.warn);
+          if (!r.ok && !r.warn) warnings.push("create_text \u672A\u751F\u6210\u5143\u7D20");
+        } else if (call.tool === "create_audio") {
+          const r = doCreateAudio(call.args ?? {}, scene);
+          if (r.warn) warnings.push(r.warn);
+        } else if (call.tool === "add_keyframe") {
+          const r = doAddKeyframe(call.args ?? {}, scene);
+          if (r.ok) keyframeCount++;
+          if (r.warn) warnings.push(r.warn);
+        } else if (call.tool === "create_image") {
+          imageIds.add(doCreateImage(call.args ?? {}, scene, width, height));
+        } else {
+          warnings.push(`\u672A\u77E5\u5DE5\u5177 ${call.tool}\uFF0C\u5DF2\u8DF3\u8FC7`);
+        }
+      } catch (e) {
+        warnings.push(`\u5DE5\u5177 ${call.tool} \u6267\u884C\u5F02\u5E38\uFF1A${e.message}`);
+      }
+    }
+    let maxT = 0;
+    for (const el of scene.elements) for (const kf of el.keyframes) maxT = Math.max(maxT, Number(kf.time) || 0);
+    const durRaw = Number(spec.duration);
+    let durationSource = "derived";
+    if (Number.isFinite(durRaw) && durRaw > 0) {
+      scene.duration = Math.round(durRaw * 100) / 100;
+      durationSource = "explicit";
+      if (maxT > scene.duration + 1e-3) {
+        const extended = Math.ceil(maxT);
+        warnings.push(`\u7B2C ${si + 1} \u573A\u663E\u5F0F\u65F6\u957F ${scene.duration}s \u77ED\u4E8E\u6700\u540E\u4E00\u4E2A\u5173\u952E\u5E27 ${maxT}s\uFF0C\u5DF2\u5EF6\u957F\u5230 ${extended}s\uFF08\u5426\u5219\u5C3E\u90E8\u52A8\u4F5C\u88AB\u622A\u65AD\uFF09`);
+        scene.duration = extended;
+      }
+    } else {
+      scene.duration = Math.max(5, Math.ceil(maxT) + 1);
+    }
+    for (const a of scene.audios) {
+      const st = Number(a.start) || 0;
+      if (!(Number(a.duration) > 0)) {
+        a.duration = Math.max(0.5, Math.round((scene.duration - st) * 100) / 100);
+      }
+    }
+    totalElements += scene.elements.length;
+    sceneSummaries.push({
+      index: si,
+      name: scene.name,
+      duration: scene.duration,
+      duration_source: durationSource,
+      element_count: scene.elements.length,
+      audio_count: scene.audios.length,
+      transition: scene.transition.type,
+      transition_duration: scene.transition.duration,
+      call_count: calls.length
+    });
+  }
+  const issues = selfCheck(project, imageIds);
+  const blocking = issues.filter((i) => i.level === "blocking");
+  const notice = issues.filter((i) => i.level === "notice");
+  const outPath = path.join(jobdir, "output.webpr");
+  fs.writeFileSync(outPath, JSON.stringify(project));
+  const firstScene = project.scenes[0];
+  const result = {
+    ok: true,
+    element_count: totalElements,
+    keyframe_count: keyframeCount,
+    // 向后兼容：单场景时 scene_duration 就是那唯一的场景时长
+    scene_duration: firstScene ? firstScene.duration : 0,
+    duration_source: sceneSummaries[0]?.duration_source ?? "derived",
+    scene_count: project.scenes.length,
+    scenes: sceneSummaries,
+    total_duration: Math.round(project.scenes.reduce((a, s) => a + s.duration, 0) * 100) / 100,
+    // 自检读数：blocking 会被上层当作「计划没落地」触发一次重规划；notice 只提示不重试
+    selfcheck: {
+      ok: blocking.length === 0,
+      blocking: blocking.length,
+      notice: notice.length,
+      issues
+    },
+    // 截断读数：planned 与 executed 不等就说明被 stepCap 切过
+    planned_calls: flat.length,
+    executed_calls: kept.length,
+    truncated: dropped,
+    warnings,
+    project_path: outPath
+  };
+  fs.writeFileSync(path.join(jobdir, "result.json"), JSON.stringify(result, null, 2));
+  return result;
+}
+function emitSchema() {
+  const schema = [
+    {
+      name: "create_engine",
+      desc: "\u7A0B\u5E8F\u5316\u751F\u6210\u4E00\u53F0 3D \u53D1\u52A8\u673A\uFF08\u7F38\u4F53/\u6D3B\u585E/\u8FDE\u6746/\u66F2\u8F74/\u98DE\u8F6E\uFF09\uFF0C\u5404\u90E8\u4EF6\u4E3A\u72EC\u7ACB 3D \u4F53\u7D20\uFF0C\u53EF\u5728\u540E\u7EED\u7528 add_keyframe \u7ED9\u5B83\u4EEC\u505A\u52A8\u753B\u3002\u6574\u53F0\u53D1\u52A8\u673A\u4F1A\u81EA\u52A8\u7B49\u6BD4\u7F29\u653E\u5E76\u5C45\u4E2D\u5230\u753B\u5E03\u7248\u5FC3\uFF08\u8D85\u51FA\u753B\u5E03\u65F6\u6309\u6BD4\u4F8B\u7F29\u5C0F\uFF09\uFF0C\u6240\u4EE5\u4E0D\u7528\u81EA\u5DF1\u7B97\u5750\u6807\u3002",
+      args: [
+        { name: "cylinders", type: "number", desc: "\u6C14\u7F38\u6570\uFF08\u9ED8\u8BA4 4\uFF0C\u8303\u56F4 1~8\uFF09" },
+        { name: "metalColor", type: "string", desc: "\u91D1\u5C5E\u4EF6\u989C\u8272 hex\uFF08\u5982 #9aa3b2\uFF09" }
+      ],
+      // 子元素稳定 id，供 add_keyframe 的 elementId 引用
+      elementIds: ["engine.block", "engine.crank", "engine.flywheel", "engine.piston_0..N-1", "engine.rod_0..N-1"]
+    },
+    {
+      name: "create_shape",
+      desc: "\u751F\u6210\u4E00\u4E2A 2D/2.5D \u5F62\u72B6\uFF08circle/rect/triangle/star\uFF09\uFF0C\u7528\u4E8E\u57FA\u7840\u56FE\u5F62\u52A8\u753B\u3002\u5143\u7D20\u4F1A\u81EA\u52A8\u6536\u8FDB\u753B\u5E03**\u7248\u5FC3**\uFF08\u8D85\u51FA\u4F1A\u7B49\u6BD4\u7F29\u5C0F\u5E76\u5939\u56DE\u8FB9\u754C\uFF09\uFF0C\u6240\u4EE5\u7ED9\u4E2A\u5927\u81F4\u4F4D\u7F6E\u5373\u53EF\u3002",
+      args: [
+        { name: "id", type: "string", desc: "\u5143\u7D20\u552F\u4E00 id\uFF08\u5FC5\u586B\uFF0C\u4F9B add_keyframe \u5F15\u7528\uFF0C\u5982 shape_logo\uFF09" },
+        { name: "shape", type: "string", desc: "\u5F62\u72B6\uFF1Acircle/rect/triangle/star" },
+        { name: "color", type: "string", desc: "\u586B\u5145\u8272 hex\uFF08\u9ED8\u8BA4 #4f8cff\uFF09" },
+        { name: "size", type: "number", desc: "\u8FB9\u957F/\u76F4\u5F84 px\uFF08\u9ED8\u8BA4 120\uFF0C\u81EA\u52A8\u94B3\u5236\u5230 10~\u753B\u5E03\u77ED\u8FB9\uFF09" },
+        { name: "x", type: "number", desc: "\u4E2D\u5FC3 x\uFF08\u753B\u5E03\u5750\u6807\uFF0C\u9ED8\u8BA4\u753B\u5E03\u4E2D\u5FC3\uFF09" },
+        { name: "y", type: "number", desc: "\u4E2D\u5FC3 y\uFF08\u9ED8\u8BA4\u753B\u5E03\u4E2D\u5FC3\uFF09" },
+        { name: "rotation", type: "number", desc: "\u521D\u59CB\u65CB\u8F6C\u89D2\uFF08\u5EA6\uFF0C\u9ED8\u8BA4 0\uFF09" }
+      ]
+    },
+    {
+      name: "create_text",
+      desc: "\u751F\u6210\u4E00\u6BB5**\u53EF\u7F16\u8F91\u6587\u5B57**\uFF08\u6807\u9898/\u5B57\u5E55/\u8BF4\u660E\u6587\u5B57\uFF09\u3002\u4EA7\u7269\u91CC\u662F\u771F\u6587\u5B57\u5143\u7D20\uFF0C\u7F16\u8F91\u5668\u6253\u5F00\u540E\u53EF\u7EE7\u7EED\u6539\u5185\u5BB9/\u5B57\u53F7/\u989C\u8272\u3002\u6846\u5C3A\u5BF8\u6309\u300C\u6700\u957F\u884C\u5B57\u6570 \xD7 \u5B57\u53F7 \xD7 \u7CFB\u6570\u300D\u4F30\u7B97\uFF08\u4E0E\u7F16\u8F91\u5668\u91CC AI \u9020\u5B57\u540C\u4E00\u6761\u516C\u5F0F\uFF09\uFF0C\u957F\u6587\u6848\u4F1A\u81EA\u52A8\u7B49\u6BD4\u6536\u8FDB\u7248\u5FC3\uFF0C\u4E0D\u4F1A\u88AB\u88C1\u3002",
+      args: [
+        { name: "id", type: "string", desc: "\u5143\u7D20\u552F\u4E00 id\uFF08\u53EF\u9009\uFF1B\u7ED9\u4E86\u4FBF\u4E8E add_keyframe \u5F15\u7528\uFF0C\u5982 title_1\uFF09" },
+        { name: "text", type: "string", desc: "\u6587\u5B57\u5185\u5BB9\uFF08\u5FC5\u586B\uFF09\uFF1B\u9700\u8981\u6362\u884C\u7528 \\n" },
+        { name: "fontSize", type: "number", desc: "\u5B57\u53F7 px\uFF08\u9ED8\u8BA4 64\uFF0C\u81EA\u52A8\u94B3\u5236\u5230 8~\u753B\u5E03\u77ED\u8FB9\u4E00\u534A\uFF09" },
+        { name: "color", type: "string", desc: "\u6587\u5B57\u989C\u8272 hex\uFF08\u9ED8\u8BA4 #ffffff\uFF09" },
+        { name: "x", type: "number", desc: "\u4E2D\u5FC3 x\uFF08\u9ED8\u8BA4\u753B\u5E03\u4E2D\u5FC3\uFF09" },
+        { name: "y", type: "number", desc: "\u4E2D\u5FC3 y\uFF08\u9ED8\u8BA4\u753B\u5E03\u4E2D\u5FC3\uFF09" },
+        { name: "bold", type: "boolean", desc: "\u662F\u5426\u52A0\u7C97\uFF08\u9ED8\u8BA4 true\uFF09" },
+        { name: "align", type: "string", desc: "\u884C\u5185\u5BF9\u9F50\uFF1Aleft / center / right\uFF08\u9ED8\u8BA4 center\uFF09" }
+      ]
+    },
+    {
+      name: "create_image",
+      desc: "\u628A\u4E00\u5F20\u7528\u6237\u56FE\u7247\u4EE5 1:1\uFF08\u539F\u751F\u5206\u8FA8\u7387\uFF09\u94FA\u6EE1\u6574\u4E2A\u753B\u5E03\uFF0C\u4F5C\u4E3A\u573A\u666F\u5E95\u56FE\u3002\u8FD9\u662F\u300C\u56FE\u7247\u4E00\u6BD4\u4E00\u7A0B\u5E8F\u5316\u8FD8\u539F\u300D\u51B7\u8DEF\u5F84\u7684\u5165\u53E3\uFF1A\u56FE\u7247\u6309 assetId(dataURL) \u76F4\u63A5\u5F15\u7528\uFF0C\u753B\u5E03\u5C3A\u5BF8\u81EA\u52A8\u8BBE\u4E3A\u56FE\u7247\u539F\u751F\u5C3A\u5BF8\uFF0C\u7F16\u8F91\u5668\u6253\u5F00\u540E\u4E0E\u539F\u4EF6\u9010\u50CF\u7D20\u4E00\u81F4\uFF1B\u540E\u7EED\u53EF\u7528 add_keyframe \u7ED9\u8FD9\u5F20\u56FE\u672C\u8EAB\u505A\u7F29\u653E/\u4F4D\u79FB/\u900F\u660E\u5EA6\u52A8\u753B\u3002",
+      args: [
+        { name: "assetId", type: "string", desc: "\u56FE\u7247\u6E90\uFF1AdataURL\uFF08data:image/png;base64,\u2026\uFF09\u6216\u7AD9\u5185\u76F8\u5BF9\u8DEF\u5F84 / http(s) \u94FE\u63A5" },
+        { name: "x", type: "number", desc: "\u5DE6\u4E0A\u89D2 x\uFF08\u9ED8\u8BA4 0\uFF0C\u94FA\u6EE1\u65F6\u4E0D\u7528\u6539\uFF09" },
+        { name: "y", type: "number", desc: "\u5DE6\u4E0A\u89D2 y\uFF08\u9ED8\u8BA4 0\uFF09" },
+        { name: "width", type: "number", desc: "\u5143\u7D20\u5BBD\uFF08\u9ED8\u8BA4=\u753B\u5E03\u5BBD\uFF0C\u5373\u56FE\u7247\u539F\u751F\u5BBD\uFF09" },
+        { name: "height", type: "number", desc: "\u5143\u7D20\u9AD8\uFF08\u9ED8\u8BA4=\u753B\u5E03\u9AD8\uFF09" },
+        { name: "fit", type: "string", desc: "\u586B\u5145\u65B9\u5F0F\uFF1Afill(\u62C9\u4F38\u94FA\u6EE1,\u9ED8\u8BA4) / cover(\u7B49\u6BD4\u8986\u76D6\u5C45\u4E2D\u88C1\u5207) / contain(\u7B49\u6BD4\u5B8C\u6574\u663E\u793A)" },
+        { name: "name", type: "string", desc: "\u5143\u7D20\u540D\uFF08\u9ED8\u8BA4\u300C\u56FE\u7247\u300D\uFF09" }
+      ]
+    },
+    {
+      name: "create_audio",
+      desc: "\u7ED9\u573A\u666F\u52A0\u4E00\u6761\u97F3\u9891\uFF1A\u80CC\u666F\u97F3\u4E50\uFF08\u5185\u7F6E\u5408\u6210\u66F2\uFF0C\u65E0\u9700\u7D20\u6750\u6587\u4EF6\uFF09\u6216\u97F3\u6548\u3002\u4EA7\u7269\u91CC\u662F\u771F\u97F3\u8F68\uFF08source=synth\uFF09\uFF0C\u7F16\u8F91\u5668\u9884\u89C8\u4E0E\u89C6\u9891\u5BFC\u51FA\u7531 WebAudio \u5B9E\u65F6\u5408\u6210\u64AD\u653E\u3002\u26A0\uFE0F \u6BCF\u573A\u6700\u591A 4 \u6761\uFF1BBGM \u6574\u573A\u901A\u5E38\u53EA\u8981\u4E00\u6761\u3001\u97F3\u91CF 0.2~0.3\uFF08\u5426\u5219\u76D6\u4F4F\u753B\u9762\uFF09\uFF1B\u97F3\u6548 start \u586B\u52A8\u4F5C\u53D1\u751F\u7684\u65F6\u523B\u3002",
+      args: [
+        { name: "track", type: "string", desc: "\u66F2\u76EE id\uFF08kind=music\uFF09\u6216\u97F3\u6548 id\uFF08kind=sfx\uFF09\uFF0C\u5FC5\u987B\u53D6\u81EA\u4E0A\u4E0B\u6587\u91CC\u7ED9\u51FA\u7684\u6E05\u5355" },
+        { name: "kind", type: "string", desc: "music(\u80CC\u666F\u97F3\u4E50\uFF0C\u9ED8\u8BA4) / sfx(\u97F3\u6548)" },
+        { name: "volume", type: "number", desc: "\u97F3\u91CF 0~1\uFF08BGM \u9ED8\u8BA4 0.25\uFF0C\u97F3\u6548\u9ED8\u8BA4 0.7\uFF09" },
+        { name: "start", type: "number", desc: "\u573A\u666F\u5185\u5F00\u59CB\u79D2\uFF08\u9ED8\u8BA4 0\uFF1B\u97F3\u6548\u586B\u52A8\u4F5C\u53D1\u751F\u7684\u65F6\u523B\uFF09" },
+        { name: "duration", type: "number", desc: "\u65F6\u957F\u79D2\uFF08BGM \u4E0D\u7ED9 = \u94FA\u6EE1\u672C\u573A\u5269\u4F59\uFF1B\u97F3\u6548\u9ED8\u8BA4 1\uFF09" },
+        { name: "fadeIn", type: "number", desc: "\u6DE1\u5165\u79D2\uFF08BGM \u9ED8\u8BA4 0.5\uFF0C\u97F3\u6548\u9ED8\u8BA4 0\uFF09" },
+        { name: "fadeOut", type: "number", desc: "\u6DE1\u51FA\u79D2\uFF08BGM \u9ED8\u8BA4 1.0\uFF0C\u97F3\u6548\u9ED8\u8BA4 0\uFF09" },
+        { name: "loop", type: "boolean", desc: "\u662F\u5426\u5FAA\u73AF\uFF08BGM \u9ED8\u8BA4 true\uFF0C\u97F3\u6548 false\uFF09" }
+      ]
+    },
+    {
+      name: "add_keyframe",
+      desc: "\u7ED9\u6307\u5B9A\u5143\u7D20\u5728\u65F6\u95F4 time(\u79D2) \u6253\u4E00\u4E2A\u5173\u952E\u5E27\uFF1B\u540C\u4E00\u5143\u7D20\u591A\u4E2A\u4E0D\u540C time \u7684\u5173\u952E\u5E27\u4F1A\u5F62\u6210\u52A8\u753B\u3002\u26A0\uFE0F \u4F4D\u7F6E/\u65CB\u8F6C\u7528\u3010\u76F8\u5BF9\u589E\u91CF\u3011\u6700\u7A33\uFF1Ady=\u76F8\u5BF9\u5F53\u524D y \u7684\u4F4D\u79FB(px)\u3001drotateZ=\u76F8\u5BF9\u5F53\u524D\u7ED5Z\u65CB\u8F6C\u5EA6\u7684\u589E\u91CF\uFF1B\u7EDD\u5BF9\u5750\u6807(x/y/rotation/rotateZ) \u4F1A\u88AB\u5F53\u4F5C\u5143\u7D20\u6700\u7EC8\u503C\uFF0C**\u52A1\u5FC5\u662F\u771F\u5B9E\u7EDD\u5BF9\u5750\u6807**\u624D\u7528\u3002",
+      args: [
+        { name: "elementId", type: "string", desc: "\u76EE\u6807\u5143\u7D20 id\uFF08create_engine \u7684\u5B50 id / create_shape \u7684 id / create_text \u7684 id\uFF09" },
+        { name: "time", type: "number", desc: "\u573A\u666F\u5185\u65F6\u95F4\uFF08\u79D2\uFF09" },
+        {
+          name: "easing",
+          type: "string",
+          desc: "\u26A0\uFE0F \u63CF\u8FF0\u300C**\u672C\u5E27 \u2192 \u4E0B\u4E00\u5E27**\u300D\u8FD9\u4E00\u6BB5\u7684\u7F13\u52A8\u66F2\u7EBF\uFF08\u4E0D\u662F\u8FDB\u5165\u672C\u5E27\u7684\u66F2\u7EBF\uFF09\u3002\u53EF\u7528\uFF1Alinear(\u5300\u901F) / ease(\u9ED8\u8BA4) / easeIn(\u52A0\u901F) / easeOut(\u51CF\u901F) / easeInOut / backOut(\u56DE\u5F39) / bounceOut / elasticOut / spring / cubicBezier\u3002\u7ECF\u9A8C\uFF1A\u5300\u901F\u65CB\u8F6C\u7528 linear\uFF0C\u5165\u573A\u7528 easeOut\uFF0C\u9000\u573A\u7528 easeIn\uFF0C\u5F3A\u8C03\u56DE\u5F39\u7528 backOut\u3002"
+        },
+        { name: "dy", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D y \u7684\u4F4D\u79FB\u589E\u91CF px\uFF08\u63A8\u8350\u7528\u4E8E\u6D3B\u585E\u4E0A\u4E0B\uFF0C\u5982 -24 \u8868\u793A\u4E0A\u79FB 24px\uFF09" },
+        { name: "dx", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D x \u7684\u4F4D\u79FB\u589E\u91CF px" },
+        { name: "drotateZ", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D\u7ED5 Z \u8F74\u65CB\u8F6C\u5EA6\u7684\u589E\u91CF\uFF08\u63A8\u8350\u7528\u4E8E\u66F2\u8F74\uFF1A360 \u8868\u793A\u8F6C\u4E00\u5708\uFF09" },
+        { name: "drotation", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D 2D \u65CB\u8F6C\u89D2\u589E\u91CF" },
+        { name: "dscaleX", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D X \u7F29\u653E\u589E\u91CF\uFF081=\u653E\u5927\u5230 2 \u500D\uFF09" },
+        { name: "dscaleY", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D Y \u7F29\u653E\u589E\u91CF" },
+        { name: "dopacity", type: "number", desc: "\u76F8\u5BF9\u5F53\u524D\u4E0D\u900F\u660E\u5EA6\u589E\u91CF\uFF08-1=\u6DE1\u51FA\u5230 0\uFF1B\u53EF\u53E0\u52A0\uFF09" },
+        { name: "x", type: "number", desc: "\u5DE6\u4E0A\u89D2 x\u3010\u7EDD\u5BF9\u5750\u6807\uFF0C\u614E\u7528\u3011" },
+        { name: "y", type: "number", desc: "\u5DE6\u4E0A\u89D2 y\u3010\u7EDD\u5BF9\u5750\u6807\uFF0C\u614E\u7528\u3011" },
+        { name: "rotation", type: "number", desc: "2D \u65CB\u8F6C\u89D2\u3010\u7EDD\u5BF9\u3011" },
+        { name: "rotateZ", type: "number", desc: "3D \u7ED5 Z \u8F74\u65CB\u8F6C\u89D2\u3010\u7EDD\u5BF9\uFF0C\u614E\u7528\u3011" },
+        { name: "scaleX", type: "number", desc: "X \u7F29\u653E\u3010\u7EDD\u5BF9\u3011" },
+        { name: "scaleY", type: "number", desc: "Y \u7F29\u653E\u3010\u7EDD\u5BF9\u3011" },
+        { name: "opacity", type: "number", desc: "\u4E0D\u900F\u660E\u5EA6 0~1\u3010\u7EDD\u5BF9\u3011" },
+        { name: "width", type: "number", desc: "\u5BBD\u3010\u7EDD\u5BF9\u3011" },
+        { name: "height", type: "number", desc: "\u9AD8\u3010\u7EDD\u5BF9\u3011" }
+      ]
+    }
+  ];
+  process.stdout.write(JSON.stringify(schema));
+}
+function emitContext(argv) {
+  const idx = argv.indexOf("--context");
+  const nums = argv.slice(idx + 1).map((s) => Number(s)).filter((n2) => Number.isFinite(n2) && n2 > 0);
+  const w = nums.length > 0 ? Math.round(nums[0]) : 1280;
+  const h = nums.length > 1 ? Math.round(nums[1]) : 720;
+  process.stdout.write(JSON.stringify({
+    width: w,
+    height: h,
+    liveArea: liveAreaRect(w, h),
+    // 转场候选 + 内置曲库：Python 侧只用这一份，不另抄（同版心的道理）。
+    transitions: AI_TRANSITIONS,
+    transitionDefault: { type: "fade", duration: TRANSITION_DUR_DEFAULT },
+    audio: {
+      music: MUSIC_TRACKS.map((t) => ({ id: t.id, name: t.name, loopSeconds: musicLoopSeconds(t.id) })),
+      sfx: SFX_LIST.map((s) => ({ id: s.id, name: s.name }))
+    }
+  }));
+}
+function main() {
+  const argv = process.argv.slice(2);
+  if (argv.includes("--schema")) {
+    emitSchema();
+    return;
+  }
+  if (argv.includes("--context")) {
+    emitContext(argv);
+    return;
+  }
+  const planIdx = argv.indexOf("--plan");
+  const jobIdx = argv.indexOf("--jobdir");
+  if (planIdx < 0 || jobIdx < 0) {
+    process.stderr.write("\u7528\u6CD5: node executor.mjs --plan <plan.json> --jobdir <dir> | --schema\n");
+    process.exit(2);
+  }
+  const planPath = argv[planIdx + 1];
+  const jobdir = argv[jobIdx + 1];
+  const plan = JSON.parse(fs.readFileSync(planPath, "utf8"));
+  const result = runPlan(plan, jobdir);
+  process.stdout.write(JSON.stringify(result));
+}
+main();
